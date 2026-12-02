@@ -11,7 +11,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { makeHub } from './helpers/makeHub.js';
 import { logEvents } from './helpers/logEvents.js';
-import { WATCHDOG_MS, IDLE_DISCONNECT_MS, SUPERSEDED_ALARM_INTERVALS } from '../src/worker.js';
+import { WATCHDOG_MS, IDLE_DISCONNECT_MS, SUPERSEDED_ALARM_INTERVALS } from '../src/lib.js';
 
 const ALARM_MS = 60_000; // WATCHDOG_MS
 const TICK_MS = 25_000; // HEARTBEAT_MS

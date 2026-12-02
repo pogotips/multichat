@@ -4,6 +4,115 @@
 
 ## [Unreleased]
 
+### Changed
+- **YT poller: base image moved from Node 20 to Node 24 (poller only, no Worker change, no `RELEASE_VERSION` bump).** Node 20 is past end of life. `Dockerfile` pins `node:24-alpine` by digest (v24.22.3, 2026-11-28). Checked before the switch in a throwaway Node 24 container on the poller host: `npm ci --omit=dev`, the `youtube-chat` patch, and a real `probeCurrentLive` call.
+
+### Fixed
+- **YT poller: discovery says `probe_failed` when the live-page fetch fails (poller only, no Worker change, no `RELEASE_VERSION` bump).** During the 2026-12-02 `HPE_HEADER_OVERFLOW` outage every fetch failed, yet `yt_discovery` logged `none_live` with bare `unknown` candidates, identical to nobody being live. `walkChannels` now keeps the probe `reason` and `detail` on a candidate whose miss is not a known not-live message (`classifyProbeMiss`; a throwing probe logs `probe: "threw"`), and `chooseAttach` / `decideChannelSwitch` return `probe_failed` instead of `none_live` when nobody has a video and a probe failed. Log-only: attach, retry, switch and watchdog behaviour are unchanged.
+- **YT poller: Node header limit raised to 64 KB (poller only, no Worker change, no `RELEASE_VERSION` bump).** On 2026-12-02 YouTube's `/channel/<id>/live` page began sending about 18 KB of response headers. Node's 16 KB default failed every discovery fetch with `HPE_HEADER_OVERFLOW`, so the poller logged `none_live` during a live stream and no YouTube chat reached the hub. The `Dockerfile` now sets `NODE_OPTIONS=--max-http-header-size=65536` and `npm start` passes the same flag; a test in `dockerfile.test.mjs` guards both.
+- **YT poller: bounded drain on shutdown, authed diagnostic no longer hides a failed side (poller only, no Worker change, no `RELEASE_VERSION` bump).** SIGTERM/SIGINT now stop chat and the pending reconnect, flush the retry queue for at most 5 s (`drainForShutdown`), log `poller_shutdown` with `queued`/`remaining` and exit 0, instead of dropping queued chat on a redeploy. `authed-chat-difftest.mjs` names the failed side and exits 1 when a child exits non-zero or dies by signal, and `POLL_SECONDS` must be a positive number.
+- **YT poller: audit fixes (poller only, no Worker change, no `RELEASE_VERSION` bump).** From the 2026-11-28 poller quality audit. Attaching to a stream now has a 30 s deadline (`startWithTimeout`): the `youtube-chat` page fetch has no timeout of its own, and a stalled one left the poller with no session and no retry while heartbeats kept flowing. A probe or attach that timed out is now stopped again once its `start()` settles (`abandonLiveChat`), so a late page fetch can no longer start a poll loop nobody holds. `run()` and `drainLoop()` are caught (`runGuarded`), so an unexpected throw costs one log line and a retry, not a process exit. The unknown-renderer counter is capped at 50 keys plus `_other` (`bumpCount`). A capture file whose rotation fails drops the line and no longer grows past its cap. `MULTICHAT_URL` is checked at boot. Removed `fetchYtCounts` and `probeCurrentLiveId` (no product caller). A new test pins the banner-id pattern shared by hand between `redirect.mjs` and the Worker.
+- **YT poller: a waiting room no longer pins the poller (poller only, no Worker change, no `RELEASE_VERSION` bump).** `watchdogTick` reset the `not_live` streak whenever a cycle fetched anything. A scheduled broadcast's waiting room re-serves about 15 stale items on every poll, so the 2-minute `yt_rediscovery` probe never fired and the poller stayed on the upcoming video for 6h+ while the real stream ran (2026-10-31; the feed showed Twitch only). With the liveness gate on and liveness `not_live`, a cycle now counts toward the rediscovery cadence whatever it fetched. `live`, `unknown` and gate-off paths still reset on a nonzero fetch. This was hand-patched on the poller host on 2026-10-31 and is ported here so the next rsync does not revert it; logic is identical, comments and quote style differ.
+
+### Added
+- **YT poller: build id in logs (poller only, no Worker change, no `RELEASE_VERSION` bump).** `computeBuildId` hashes the poller's `*.mjs` files; a `poller_boot` line logs it with the Node version, and `poller_heartbeat` carries `build` (log-only, not in the POST body). Also: the four identical liveness calls in `poller.mjs` are now one `currentLiveness()` helper.
+- **YT poller: multi-channel discovery (poller only, no Worker change, no `RELEASE_VERSION` bump).** `YT_CHANNEL_ID` now accepts a comma-separated list (trimmed, empties and duplicates dropped; a single id behaves exactly as before). With more than one channel, each `run()` walks the list (one `fetchLivePage` per channel, errors isolated per channel), looks up each hit's phase (`live` / `upcoming` / `ended` / `unknown`, from `videos.list` `liveStreamingDetails`) and attaches to the best by `live > upcoming > unknown > ended`, list order within a rank. One `yt_discovery {candidates, chosen, reason}` line per walk (`reason`: `ranked`, `multiple_live`, `none_live`, `walk_failed: ...`); a failed walk falls back to list order with every liveness `unknown`. While attached to a not-live video, the existing rediscovery probe also walks the other channels and, if one outranks the held video, stops the session with reason `liveness probe: channel switch` through the same teardown as the videoId-changed case (two live at once never switches; reason `multiple_live`). `yt_session_start` / `yt_session_end` now carry `channelId`. Without `YOUTUBE_API_KEY` every candidate is `unknown` (one warning per process) and list order wins. `fetchYtVideoState`'s `liveness` gains an additive `phase` field; `state` is unchanged.
+
+## [2026.11.30.4]
+
+### Removed
+- **The points-funded gigantify path.** The `channel.channel_points_automatic_reward_redemption.add` subscription, its `points` mode in `handleGigantifyDedupe`, `markPointsGigantify`, the `pointsGigantify` row flag, the `.points-gigantify` CSS and the `points_gigantify_applied` and `automatic_reward_redemption_unmapped` logs are gone. Twitch documents that reward type on v1 as a Power-up redeemed with Bits, and production logs showed it firing alongside `channel.bits.use` for the same Bits gigantify. The double delivery left stray pending dedupe entries that could flag or hide the viewer's next same-emote message, and in one arrival order showed the giant emote twice. `channel.bits.use` already covers every Bits gigantify. Desired EventSub subscriptions drop from 8 to 7; the OAuth scope list is unchanged (`channel:read:redemptions` still backs the custom-reward redemption sub). `ensureEventSubSubscriptions` never deletes extras, so the old Twitch subscription keeps delivering until it is deleted there; the handler answers 2xx and ignores it (regression test added).
+
+## [2026.11.30.3]
+
+### Fixed
+- **A failed nickname save no longer leaves the hub out of step with storage.** `handleNickSet` changed the in-memory `nicks` and `nickNames` maps before the two storage writes, so a failed write left the hub showing a nickname that was gone after the next restart. It now snapshots both maps first, and if a write throws it restores them, logs `nick_put_failed`, and returns 500 with reason `storage`. Nothing is broadcast or relabelled on that path.
+- **A tab inside a nickname no longer glues the words together.** `cleanNick` stripped control characters before collapsing whitespace, so "Big<tab>Bird" became "BigBird". It now collapses whitespace first, so it becomes "Big Bird"; zero-width and bidi characters are still dropped.
+
+## [2026.11.30.2]
+
+### Fixed
+- **A failed save of a learned mention name is no longer silent.** When the hub learns the name a nicknamed chatter is @mentioned by, the storage write is not awaited. A failure used to be swallowed, so the name was lost at the next hub restart. `saveNickNames` now logs `nick_names_put_failed` (error level) and tries again on the next message from any nicknamed chatter.
+
+## [2026.11.30.1]
+
+### Added
+- **Nicknames now apply to @mentions.** When a chatter writes "@handle" and that person has a nickname, the PWA and the overlay show "@nickname" and both TTS paths speak the nickname. The hub stamps `msg.ats` on such a message (`stampAts`, `mentionNicks`). A Twitch login always resolves; a Twitch display name that differs from the login and a YouTube handle are learned from that chatter's own messages and kept in storage under `NICK_NAMES_STORAGE_KEY`. Same platform only. A mention already on screen keeps its text until reload.
+
+## [2026.11.29.3]
+
+### Changed
+- **`compatibility_date` 2026-10-01 to 2026-11-24 (step 3 of 3, audit F12).** Runtime defaults this turns on, all dated 2026-11-17 unless noted: `enable_request_signal` (incoming `request.signal` fires on client disconnect; the worker never reads it, and `request_signal_passthrough` stays off), `new_module_registry` (the worker ships as one bundled module with two static imports and no import attributes), `pipe_to_backward_propagation` (no `pipeTo`/`pipeThrough` in server code), `cache_option_preserves_cache_control` (no server-side `fetch` sets `cache`), and `nodejs_process_version_24` (2026-11-24; `process.version` is not read). No code change.
+
+## [2026.11.29.2]
+
+### Changed
+- **`compatibility_date` 2026-09-15 to 2026-10-01 (step 2 of 3, audit F12).** Runtime default this turns on: `durable_object_io_tasks_prevent_eviction` (pending `waitUntil` promises and timers keep a Durable Object in memory for up to 15 minutes each after its clients leave). ChatHub clears its heartbeat, poll and IRC keepalive timers when it goes idle, so the effect is at most a slightly later eviction. No code change.
+
+## [2026.11.29.1]
+
+### Changed
+- **`compatibility_date` 2026-07-20 to 2026-09-15 (step 1 of 3, audit F12).** Runtime defaults this turns on: `nodejs_compat` (2026-08-04; the worker uses no Node APIs and no `process`/`Buffer` globals) and `spec_compliant_dispatch_exceptions` (2026-09-15; a throwing event listener is reported and no longer stops the other listeners). The only server-side listeners are the four on the Twitch IRC socket, one per event, so nothing is reordered. No code change.
+
+## [2026.11.28.5]
+
+### Added
+- **Rate limit on the unauthenticated page routes.** `GET /`, `GET /overlay`, `GET /api/version` and `GET /manifest.webmanifest` are limited per IP through the optional `RATE_LIMITER` binding (120 requests per 60 s per Cloudflare location, set in `wrangler.jsonc`). Over the limit gets a 429 with `retry-after: 60`. It fails open: no binding or a binding error lets the request through. `/events`, `/eventsub/callback`, `/ingest/yt` and the icons are deliberately not limited. New deploy config: add the `ratelimits` block from `wrangler.jsonc.example`.
+
+## [2026.11.28.4]
+
+### Added
+- **The OBS overlay reloads itself after a deploy.** It checks `/api/version` on every stream open and every 5 minutes, and reloads when the server version differs from its own (`checkVersion`, `overlayReloadDue`). It never reloads while TTS is speaking or queued, and at most once a minute. A reload starts with an empty feed and does not re-speak: the speak-once ledger is saved first. One-time step: refresh the browser source once after this version ships, since the overlay already loaded in OBS predates the check.
+- **The overlay `name` colour now works.** `OVERLAY_PARAM_SPEC` always had it and the builder page always offered it, but the overlay coloured names with `text`. Names now use `name`; a scene URL without `name` keeps following `text`, so existing scenes look the same. The builder preview shows `name` and `sub` colours too.
+
+## [2026.11.28.3]
+
+### Fixed
+- **Twitch tokens are requested once per cold start, not twice.** The viewer poll and the EventSub reconcile both asked for an app token at the same moment, and the follower poll and the EventSub scope check both refreshed the user token with the same refresh token, which Twitch rotates on use. Concurrent callers now share one in-flight request per token (`getTwitchAppToken`, `getTwitchUserToken`).
+
+## [2026.11.28.2]
+
+### Fixed
+- **Local `wrangler dev` starts again.** Three numeric constants were named exports of `src/worker.js`, which workerd rejects on an entry module. They now live in `src/lib.js`, and `test/entry-exports.test.js` guards the rule.
+- **Six Twitch API calls now have a timeout** (user-token refresh, follower poll, EventSub scope check, list, create, delete). A hung Twitch response no longer holds the Durable Object open. The token refresh gets 30 s, the rest 10 s.
+
+### Changed
+- **Cleanup from the 2026-11-28 quality audit, no behavior change intended.** One implementation of each image-host allowlist (`isAllowedGifUrl`, `isAllowedEmojiUrl` in `src/lib.js`), a `hub(env)` stub helper, one batched storage read on Durable Object start, three comment blocks moved back above the code they describe, and the unused `normalizeSpokenMentions` removed.
+- **`POST /overlay/admin` reads its body with the same 512-byte cap as `/nick`** and forwards it unparsed. A malformed body now gets the Durable Object's JSON 400 (`reason: 'bad_request'`) where the edge used to answer plain-text `bad json`; an oversized one gets 413.
+- `tools/yt-reactions-probe.mjs` moved to `tools/archive/`.
+
+## [2026.11.28.1]
+
+### Added
+- **Chatter nicknames (Worker + PWA + overlay, no poller change).** Long-press a name in the PWA feed (or open the name sheet) to set a nickname for that chatter. It replaces the name on the phone feed, the sheet and the OBS overlay, and TTS speaks it through the usual curse check and say-as path. Nicknames are keyed by `userKeyOf`, cleaned by `cleanNick`, persisted in the DO (`NICK_STORAGE_KEY`, up to `NICK_MAX_ENTRIES`), and pushed live as a `nick` SSE event. `POST /nick` takes the view secret only.
+
+## [2026.11.25.2]
+
+### Added
+- **YouTube live-redirect rows.** When another YouTube channel live-redirects its viewers into the stream, the PWA shows the same purple raid banner and buzz as a Twitch raid (`"<name> redirected their viewers here"`, never spoken); this channel redirecting away shows a gray silent `"Redirecting viewers to <name>"` row. The poller detects the `addBannerToLiveChatCommand` banner from its existing `unknownAction` items (parser and patch untouched), classifies direction by the button endpoint rather than the sentence, dedupes on `actionId`, appends the raw banner to `capture/redirects.jsonl`, and posts `yt_redirect` outside the shared retry queue (4xx dropped, 5xx/network at most 3 tries) so a rejected post can never block chat. Heartbeat gains `redirectsSeen`. Worker ingest is poller-secret only, with `sanitizeYtRedirect` and a last-20 `bannerId` repeat guard. Both banner shapes are verified against real captured banners (outgoing against 11 captures, 2026-10-06; incoming against one, 2026-10-20), and incoming is classified by its `CROSS_CHANNEL_REDIRECT` banner type plus a `urlEndpoint` button. **Deploy the Worker before the poller (an older Worker answers `yt_redirect` with a 400, losing redirect rows only; 2026-11-25).** Redirect rows are never spoken (the name is attacker-influenced banner text and must not reach speech; 2026-11-25). See `docs/ARCHITECTURE.md` §3d.
+
+## [2026.11.25.1]
+
+### Fixed
+- **Phone TTS no longer goes silent on Android Chrome (PWA).** The 10 s pause/resume keepalive is a desktop Chrome workaround; on Android `pause()` ends the line being read, so the first tick that landed mid-line cut it off. The keepalive is now skipped on Android.
+- **A spoken line that never reports its end no longer blocks the queue (PWA).** The page keeps a reference to the utterance being read (Chrome can drop an unreferenced one and never fire `onend`), and a per-line timer (`ttsStallMs`, 10 s plus 150 ms per character, capped at 90 s) skips a line whose end event never arrives and reads the next one.
+
+## [2026.11.12.1]
+
+### Security
+- **Renewal-cron chat rows are caller-scoped.** A `/ingest/yt` chat POST authenticated with `MULTICHAT_RAIDQ_INGEST_SECRET` used to pass every field through `normalizeYt`, so that secret could post a row with a mod badge, a verified tick or any paid `kind`. `ChatHub.handleIngestYt` now passes only `user`, `text` and `isMember` from a non-poller body, plus `kind` and `amount` when `kind` is `member_renewed`. Everything else is dropped, including `isMod`, `verified`, `ytId` (the dedupe key), `authorId` and `emotes`. The renewal payload the cron sent (`user`, `text`, `kind: 'member_renewed'`, `amount`, `isMember`) and a plain `{user, text}` row are accepted as before. Poller posts are unchanged. DO-side: takes effect after DO adoption.
+- **Request bodies are capped while they are read.** `readBodyCapped` read the whole body and measured it afterwards, so a chunked POST with no `Content-Length` was buffered in full before the 413. It now reads the stream and stops at the cap. This covers `/eventsub/callback` (read before the signature check), `/ingest/yt`, `/tts`, `/translate` and `/client-error`.
+- **`safeEqual` never matches an empty string.** A secret set to `''` can no longer be satisfied by an empty `?t=` or header. An unset secret already failed closed.
+- **`/overlay` logs at most 64 characters of a rejected param** in `overlay_param_reject` (the route is unauthenticated).
+
+### Fixed
+- **YouTube counts must be whole and non-negative.** A heartbeat `viewers` or `likes` that is negative, fractional or past `Number.MAX_SAFE_INTEGER` is now ignored like an absent field. It used to reach the top-bar chips.
+- **Unknown `USERNOTICE` `msg-id` values named like object members are ignored.** `msg-id=constructor` resolved to an inherited member of the lookup table and built a row; both tables now have a null prototype.
+- **`/tts` and `/translate` no longer send half an emoji to the model.** When the server-side length cap lands inside a surrogate pair, the orphaned half is dropped (`dropSplitSurrogate`).
+
+### Changed
+- **`GET /api/version` also returns `commit`**, the short sha `scripts/deploy.sh` passes as `COMMIT_SHA`. It is absent after a plain `wrangler deploy`. `releaseVersion` is unchanged, so the pull-to-refresh gate behaves as before.
+
 ## [2026.10.21.1]
 
 ### Fixed

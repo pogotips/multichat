@@ -7,9 +7,9 @@
 import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { probeCurrentLiveId, createRediscoveryGate, resolveRediscoveryOutcome, formatRediscoveryLog, DEFAULT_PROBE_TIMEOUT_MS } from '../rediscovery.mjs';
+import { probeCurrentLive, createRediscoveryGate, resolveRediscoveryOutcome, formatRediscoveryLog, DEFAULT_PROBE_TIMEOUT_MS } from '../rediscovery.mjs';
 
-// Minimal LiveChat-shaped fake — only what probeCurrentLiveId touches:
+// Minimal LiveChat-shaped fake — only what probeCurrentLive touches:
 // constructor(id), on(event, cb), start(), stop(reason), removeAllListeners().
 // `behavior` controls what start() does; each test picks one shape.
 class FakeLiveChat extends EventEmitter {
@@ -46,28 +46,28 @@ function fakeCtorFor(behavior) {
   };
 }
 
-describe('probeCurrentLiveId', () => {
+describe('probeCurrentLive', () => {
   it('resolves the liveId on a successful start()', async () => {
-    const result = await probeCurrentLiveId(fakeCtorFor({ liveId: 'abc123' }), 'UCxxxx');
+    const result = (await probeCurrentLive(fakeCtorFor({ liveId: 'abc123' }), 'UCxxxx')).videoId;
     expect(result).toBe('abc123');
   });
 
   it("resolves null on 'error' (nothing currently live, or a transient failure) — never a positive signal", async () => {
-    const result = await probeCurrentLiveId(fakeCtorFor({ errorMessage: 'Live Stream was not found' }), 'UCxxxx');
+    const result = (await probeCurrentLive(fakeCtorFor({ errorMessage: 'Live Stream was not found' }), 'UCxxxx')).videoId;
     expect(result).toBeNull();
   });
 
   it('resolves null on a start() rejection rather than throwing — MEDIUM: never an unhandled rejection in the caller', async () => {
     const CtorThatRejects = fakeCtorFor({ rejects: new Error('boom') });
-    await expect(probeCurrentLiveId(CtorThatRejects, 'UCxxxx')).resolves.toBeNull();
+    await expect(probeCurrentLive(CtorThatRejects, 'UCxxxx').then((r) => r.videoId)).resolves.toBeNull();
   });
 
   it('resolves null on timeout when start() hangs (a stuck fetchLivePage must not hang the probe forever)', async () => {
     vi.useFakeTimers();
     try {
-      const promise = probeCurrentLiveId(fakeCtorFor({ hang: true }), 'UCxxxx', { timeoutMs: 100 });
+      const promise = probeCurrentLive(fakeCtorFor({ hang: true }), 'UCxxxx', { timeoutMs: 100 });
       await vi.advanceTimersByTimeAsync(150);
-      await expect(promise).resolves.toBeNull();
+      await expect(promise.then((r) => r.videoId)).resolves.toBeNull();
     } finally {
       vi.useRealTimers();
     }
@@ -86,10 +86,11 @@ describe('probeCurrentLiveId', () => {
         capturedInstance = this;
       }
     };
-    await probeCurrentLiveId(CapturingCtor, 'UCxxxx');
-    expect(capturedInstance.stopCallCount).toBe(1);
+    await probeCurrentLive(CapturingCtor, 'UCxxxx');
+    await new Promise((r) => setImmediate(r)); // let the post-start() second stop() land
+    expect(capturedInstance.stopCallCount).toBe(2);
     expect(capturedInstance.listenerCount('start')).toBe(0);
-    expect(capturedInstance.listenerCount('error')).toBe(0);
+    expect(capturedInstance.listenerCount('error')).toBe(1); // the no-op guard only
   });
 
   it('LOW (long-run sim): 200 sequential probes each leave exactly one stop() call and zero leaked listeners on their own instance', async () => {
@@ -102,13 +103,14 @@ describe('probeCurrentLiveId', () => {
       }
     };
     for (let i = 0; i < 200; i++) {
-      await probeCurrentLiveId(CapturingCtor, 'UCxxxx');
+      await probeCurrentLive(CapturingCtor, 'UCxxxx');
     }
+    await new Promise((r) => setImmediate(r));
     expect(instances).toHaveLength(200);
     for (const inst of instances) {
-      expect(inst.stopCallCount).toBe(1);
+      expect(inst.stopCallCount).toBe(2); // immediate + after start() settled
       expect(inst.listenerCount('start')).toBe(0);
-      expect(inst.listenerCount('error')).toBe(0);
+      expect(inst.listenerCount('error')).toBe(1); // the no-op guard only
     }
   });
 
@@ -125,9 +127,10 @@ describe('probeCurrentLiveId', () => {
         return true;
       }
     };
-    const result = await probeCurrentLiveId(Ctor, 'UCxxxx');
+    const result = (await probeCurrentLive(Ctor, 'UCxxxx')).videoId;
     expect(result).toBe('abc123'); // first event wins
-    expect(capturedInstance.stopCallCount).toBe(1); // cleanup ran exactly once, not twice
+    await new Promise((r) => setImmediate(r));
+    expect(capturedInstance.stopCallCount).toBe(2); // one cleanup (immediate + post-start), not two cleanups
   });
 
   it("cleanup never throws even if stop() itself throws (e.g. 'already stopped')", async () => {
@@ -139,7 +142,7 @@ describe('probeCurrentLiveId', () => {
         throw new Error('already stopped');
       }
     };
-    await expect(probeCurrentLiveId(Ctor, 'UCxxxx')).resolves.toBe('abc123');
+    await expect(probeCurrentLive(Ctor, 'UCxxxx').then((r) => r.videoId)).resolves.toBe('abc123');
   });
 });
 
@@ -274,9 +277,9 @@ describe('resolveRediscoveryOutcome (session-swap regression, LOW-2)', () => {
 // session's LiveChat instance (a different constructor call, a different
 // object, discarded after one settle).
 describe('probe/real-session isolation (LOW)', () => {
-  it('probeCurrentLiveId never logs yt_session_start or yt_session_end', async () => {
+  it('probeCurrentLive never logs yt_session_start or yt_session_end', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    await probeCurrentLiveId(fakeCtorFor({ liveId: 'abc123' }), 'UCxxxx');
+    await probeCurrentLive(fakeCtorFor({ liveId: 'abc123' }), 'UCxxxx');
     const sessionEvents = logSpy.mock.calls
       .map(([line]) => {
         try {
@@ -303,5 +306,35 @@ describe('yt_rediscovery log liveness', () => {
     expect(src).not.toMatch(/ev: 'yt_rediscovery'/);
     expect(src.match(/formatRediscoveryLog\(liveness,/g)).toHaveLength(4);
     expect(src).toContain('runRediscoveryProbe(liveness).catch(');
+  });
+});
+
+describe('probeCurrentLive late-start revive guard', () => {
+  it('after a timeout, a late start() resolve triggers a second stop() and a late error emit does not throw', async () => {
+    vi.useFakeTimers();
+    try {
+      let instance;
+      let resolveStart;
+      const Ctor = class extends FakeLiveChat {
+        constructor(id) {
+          super(id, {});
+          instance = this;
+        }
+        start() {
+          return new Promise((resolve) => { resolveStart = resolve; });
+        }
+      };
+      const promise = probeCurrentLive(Ctor, 'UCxxxx', { timeoutMs: 100 });
+      await vi.advanceTimersByTimeAsync(150);
+      const result = await promise;
+      expect(result.reason).toBe('timeout');
+      expect(instance.stopCallCount).toBe(1);
+      resolveStart(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(instance.stopCallCount).toBe(2);
+      expect(() => instance.emit('error', new Error('late'))).not.toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

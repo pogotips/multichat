@@ -164,6 +164,10 @@ external renewal cron (optional, renewals) ────────────�
     and is retried against the seed exactly once if the stored token is ever
     rejected (covers a manual re-consent + fresh `wrangler secret put`
     without a code change).
+    Concurrent callers of `getTwitchAppToken` / `getTwitchUserToken` share one
+    in-flight request per token (fields `_twAppTokenInflight`,
+    `_twUserTokenInflight`), added 2026-11-28 because a cold start used to send
+    two refreshes with the same rotating refresh token.
 - **`src/worker.js` (entry module) vs `src/lib.js` (2026-07-22)**: workerd
   validates that every top-level named export of the ENTRY module (the file
   `wrangler.jsonc`'s `main` points at) is a function, class, or
@@ -181,7 +185,11 @@ external renewal cron (optional, renewals) ────────────�
   validation applies) and are imported into `worker.js` for internal use;
   tests import them from `src/lib.js` directly. Every other pure
   helper/parser stayed in `worker.js` as a plain `export function` — those
-  were never the problem.
+  were never the problem. The rule regressed once: `WATCHDOG_MS`,
+  `IDLE_DISCONNECT_MS` and `SUPERSEDED_ALARM_INTERVALS` were exported from
+  `worker.js` and broke local dev from 2026-11-12 until they moved to
+  `src/lib.js` on 2026-11-28. `test/entry-exports.test.js` now fails on any
+  plain-value export of the entry module.
 
 ## 2. Kind Table
 
@@ -240,6 +248,8 @@ string if unmapped).
 | `ad` | Twitch EventSub `channel.ad_break.begin` (§3a) | Standard gray info row, `"Ad break — <duration>s"` (+ `" (auto)"` suffix when Twitch-initiated rather than manual). |
 | `viewermilestone` | Twitch `USERNOTICE msg-id=viewermilestone` (`parseUsernotice`) — watch-streak notices | Standard gray info row, `system-msg` verbatim (e.g. `"<user> watched <N> consecutive streams and sparked a watch streak!"`). Rendered unconditionally off `msg-id`, not filtered on `msg-param-category`. Silent — not `sys:'raid'`, so `emitCategory` treats it as `'silent'`. |
 | `modechange` | YouTube `liveChatModeChangeMessageRenderer` (patched parser → `{type:'mod', action:'mode_change'}` POST → `applyYtModeChange`) — ROOMSTATE parity for slow/sub-only/emote-only toggles | Standard gray info row, renderer's own `text.runs` verbatim, ellipsized to 200 chars server-side. |
+| `raid` (YouTube source) | YouTube live redirect, incoming (`{type:'yt_redirect', dir:'in'}` → `applyYtRedirect`, §3d) | Same purple raid banner and buzz as the Twitch row above (the sys value is shared; every raid consumer reads only `sys`/`text`), text `"<name> redirected their viewers here"`. Never spoken. |
+| `redirectout` | YouTube live redirect, outgoing (`{type:'yt_redirect', dir:'out'}`, §3d) | Standard gray info row, `"Redirecting viewers to <name>"`. No buzz, no speech. |
 
 ### 2c. Other per-message flags (not a `kind`, not a `sys`)
 
@@ -253,7 +263,6 @@ string if unmapped).
 Role color precedence (`roleClass()`, shared by both platforms): `isMod` > financial `kind` (gold) > `isMember` > default text color. Twitch's per-user `tags.color` is parsed nowhere and never applied — role color only, everyone else (including VIPs and founders with no independent subscription) renders in the page's default text color.
 | `emotes` | Twitch `emotes` tag (`parseEmotes`) — entries `{id,start,end}`. YouTube custom emojis (poller `normalize.mjs`, worker `sanitizeYtEmotes`) — entries `{url,alt,start,end}` | Shared `renderText()` walker, one array, two entry shapes: Twitch derives the CDN URL from `id` (`EMOTE_ID_RE`-anchored before touching `img.src`); YouTube uses `url` directly (worker-side host-allowlisted at ingest, client re-checks as defense in depth — see §3). Both: inline `<img class="emote">` at text height, `onerror` falls back to the original text/shortcode. **`start`/`end` are Unicode code-point offsets (`[...str]` semantics), end inclusive, on both the Twitch and YouTube paths** — the poller computes YT offsets the same way the client walks them, verified by a multibyte fixture (astral + CJK + ZWJ-sequence emoji before a custom emoji). Standard unicode emoji never get an entry — they're plain text. |
 | `gifs` | Twitch `gifs` tag (`parsePrivmsg` -> `parseGifs` -> `sanitizeGifs`, `src/worker.js`, docs dated 2026-07-31) — entries `{start,end,id,url?}`, `url` present only if the host allowlist accepted it | Merged into the same `renderText()` walker as `emotes` (`mergeAnnotations`, `src/lib.js`) via a shared start-sorted annotation list — one code-point walk handles both. `start`/`end` are Unicode code-point offsets, end inclusive, same convention as `emotes`; the docs' wire format covers the whole bracketed alt-text body (`"[Y A Y Yes GIF by Djemilah Birnie]"`) in one range. Default-on eager `<img class="gif" loading="lazy" decoding="async">` (max-height 96px, rounded); the client's `gifs` localStorage toggle (off, mirrors `multichat-speak`'s pattern) instead renders a tappable `.gif-chip` that builds the `<img>` only on tap — IRL cellular bandwidth, GIFs are multi-MB and Twitch forbids picking a smaller rendition. Absent/rejected `url` (host disallowed, or a structurally-dropped entry) renders the bracketed alt text as plain gray `.gif-alt` text instead of an image — the row is never dropped. YouTube has no gif ingest path (Twitch-only feature; the poller sends no `gifs` field). GIF rows carry no `kind`, so they're structurally excluded from TTS/buzz (`emitCategory`) exactly like a plain chat message — never spoken. The overlay's `gifAlt` config param (`OVERLAY_PARAM_SPEC`, default **on** — same opt-in-not-opt-out posture as `ttsBody`, §3b) forces the `.gif-alt` text branch unconditionally regardless of url/host validity — a scene operator must explicitly set `gifAlt=off` per scene to see images at all. The PWA never reads this param and stays on its own default-on `gifsEnabled` eager `<img>` render regardless. |
-| `pointsGigantify` | Twitch EventSub `channel.channel_points_automatic_reward_redemption.add` (`reward_type: 'gigantify_an_emote'`, §3a) correlated against the matching PRIVMSG via `ChatHub.markPointsGigantify` | Gray + gold-row-sized: `.msg.points-gigantify` tint, same singular `msg.emote`/3.0-scale-image path `channel.bits.use`'s gold row uses (`EMOTE_ID_RE`-anchored). No `kind`, so never gold/ledger/buzz/TTS. Reconnect/replay-correct only — see §3a's "no live upgrade" caveat, corrected 2026-09-15. |
 | `rewardGift` | Twitch `USERNOTICE msg-id=rewardgift` (`parseUsernotice`) — a generic channel-points reward notice, **not** emote gigantify (see the internal streak-coverage audit of 2026-08-08 and internal gigantify investigation of 2026-08-01; corrected 2026-09-15 after an earlier version of this branch keyed `pointsGigantify` off this event by mistake) | Plain gray, standard-height: `.msg.reward-gift` tint, ordinary inline emotes via the shared `emotes` array — never the singular gigantify-sized field. No `kind`, silent. |
 | `recovered` | Gap-recovery paths (both platforms, §4) | `.msg.recovered { opacity: .55 }`. **No longer TTS-suppressed by the `recovered` flag** (2026.07.20.3): a financial row that landed during a connection blip and is replayed as `recovered` now buzzes/speaks **once** via the `isEmittable` id-set gate, because it carries a fresh monotonic id above the floor. Re-replays and already-heard ids are deduped by `spokenIds`; rows older than `EMIT_TTL_MS` (30 min) never fire. |
 | *(uncaptured, unclassified)* | Any Twitch IRC line the parser doesn't recognize and isn't known connection/membership scaffolding (`isProtocolNoise`) | Never rendered — written to R2 capture (§4) as untrusted data, never dropped silently |
@@ -264,19 +273,33 @@ Role color precedence (`roleClass()`, shared by both platforms): `isMod` > finan
 |---|---|---|---|
 | `MULTICHAT_VIEW_SECRET` | `?t=` query param on `GET /events` | Viewer SSE feed | Query-string auth is unavoidable — `EventSource` can't set headers. Appears in Cloudflare's own `/events` access logs (account-private). Accepted risk, kept as its own secret specifically so a leaked viewer link can't forge chat via `/ingest/yt`. Read client-side from the URL **fragment** (`location.hash`, never sent to the server on `GET /`); `<meta name="referrer" content="no-referrer">` blocks Referer leakage too. |
 | `MULTICHAT_INGEST_SECRET` | `X-Multichat-Secret` header on `POST /ingest/yt` | yt-poller only | |
-| `MULTICHAT_RAIDQ_INGEST_SECRET` | `X-Multichat-Secret` header on `POST /ingest/yt` | optional external renewal cron only (raidq no longer sends, 2026-10-06) | `handleIngestYt` accepts **either** ingest secret (`safeEqual` OR), but they're distinct values so neither caller can impersonate the other — that's the whole reason for the split. The edge threads *which* secret matched to the DO via an internal `x-multichat-caller: poller\|raidq` header; the DO's `{type:'mod'}` branch (chat-moderation control messages) requires `caller === 'poller'` and 403s otherwise — the renewal cron's plain chat-shaped renewal POSTs are unaffected, but it never gains the poller's mod-action capability just because both callers share this route. |
+| `MULTICHAT_RAIDQ_INGEST_SECRET` | `X-Multichat-Secret` header on `POST /ingest/yt` | optional external renewal cron only (raidq no longer sends, 2026-10-06) | `handleIngestYt` accepts **either** ingest secret (`safeEqual` OR), but they're distinct values so neither caller can impersonate the other — that's the whole reason for the split. The edge threads *which* secret matched to the DO via an internal `x-multichat-caller: poller\|raidq` header; the DO's `{type:'mod'}` branch (chat-moderation control messages) requires `caller === 'poller'` and 403s otherwise — the renewal cron's plain chat-shaped renewal POSTs are unaffected, but it never gains the poller's mod-action capability just because both callers share this route. Its chat rows are scoped too (2026-11-12): `ChatHub.handleIngestYt` passes only `user`, `text` and `isMember` from a non-poller body, plus `kind` and `amount` for `member_renewed`, so this secret can post a renewal row or a plain row and nothing else (no mod or verified badge, no other paid kind, no `ytId`). |
 | `TWITCH_USER_REFRESH_TOKEN` | never sent over the wire — read server-side only, from `env` or `ctx.storage` | `moderator:read:followers` scope, already user-consented | Seeds the follower-count refresh chain (§1, "Live counts"). Not compared via `safeEqual` — it's a credential the DO presents to Twitch, not an inbound auth check. `ctx.storage` (not this secret) is the live source of truth once the chain has run once, since Twitch rotates the refresh token on every use. |
 | `EVENTSUB_SECRET` | `Twitch-Eventsub-Message-Signature` header (HMAC-SHA256) on `POST /eventsub/callback` | Shared secret set on each subscription's `transport.secret` | The only auth on this route — **the first public unauthenticated route in this Worker**. See §3a for the full verification spec. Not compared with `safeEqual` directly against a header value (there's no plaintext secret to compare) — it keys an HMAC whose *digest* is then `safeEqual`-compared against the signature header. |
 
+**Rate limit on the unauthenticated page routes (audit F21, 2026-11-28).** The
+edge fetch handler calls `overRateLimit` for handlers in `RATE_LIMITED_HANDLERS`
+only: `GET /`, `GET /overlay`, `GET /api/version`, `GET /manifest.webmanifest`.
+It uses the optional `RATE_LIMITER` Workers Rate Limiting binding keyed on
+`CF-Connecting-IP` (120 per 60 s per Cloudflare location, configured in
+`wrangler.jsonc`) and answers 429 with `retry-after: 60`. It fails open: a
+missing binding or a throwing binding lets the request through. It is
+deliberately absent from `/events` (reconnect storms on bad cellular),
+`/eventsub/callback` (Twitch deliveries), `/ingest/yt` (the poller) and the icon
+routes. Both pages tolerate a 429 from `/api/version` (the PWA's
+`refreshReconnect` still connects via its `.catch`, the overlay's `checkVersion`
+checks `r.ok`).
+
 The three plaintext inbound-auth secrets above go through `safeEqual`
-(`safeEqual` in `src/worker.js`) — length-checked, type-guarded, XOR-accumulating
+(`safeEqual` in `src/worker.js`) — length-checked, type-guarded, false for an
+empty string on either side (2026-11-12), XOR-accumulating
 constant-time compare, applied *before* the DO stub is touched (edge auth
 gate, `handleEvents`/`handleIngestYt`) so an unauthenticated request never
 bills DO duration. `EVENTSUB_SECRET` follows the same "verify before the DO
 is touched" principle but via HMAC rather than direct comparison (§3a).
 
-**YouTube custom-emoji image host allowlist** — authoritative in `normalizeYt`
-(`sanitizeYtEmotes`/`isAllowedEmojiHost`, `src/worker.js`), not just client-side.
+**YouTube custom-emoji image host allowlist** — enforced in `normalizeYt`
+(`sanitizeYtEmotes` calling `isAllowedEmojiUrl`, `src/lib.js`), not just client-side.
 An emote entry's `url` must be `https:` and hostname-suffix-match `ggpht.com` or
 `googleusercontent.com`; a disallowed host **degrades** (url blanked, `alt`/the
 shortcode text still renders — the message row is never dropped) and logs
@@ -289,12 +312,12 @@ follow-up so the allowed-host positive path (e.g. `gstatic.com` for
 zero rejections. Structurally invalid entries (bad types, out-of-range/overlapping/
 unsorted offsets against the message text) are **dropped outright**, not
 degraded — a buggy or compromised poller must never hand the client's
-`[...text]` walker an offset it can't trust. The client (`isAllowedEmojiUrl`)
+`[...text]` walker an offset it can't trust. The client (the same `isAllowedEmojiUrl`)
 re-checks the same two-domain allowlist as defense in depth.
 
 **Twitch GIF image host allowlist** — same shape as the YouTube emoji
-allowlist above. Authoritative in `parsePrivmsg` (`sanitizeGifs`/
-`isAllowedGifHost`, `src/worker.js`): a gif entry's `url` must be `https:`
+allowlist above. Authoritative in `parsePrivmsg` (`sanitizeGifs`
+calling `isAllowedGifUrl`, `src/lib.js`): a gif entry's `url` must be `https:`
 and hostname must exactly match `/^media\d*\.giphy\.com$/` (a suffix/prefix
 trick like `evil.giphy.com.attacker.example` must never pass). A disallowed
 host **degrades** (url dropped, the bracketed alt text still renders as
@@ -307,7 +330,7 @@ or a range past the message body length) are **dropped outright** by
 `parseGifs`, one `{ev:'gif_parse_skip', reason}` log per message regardless
 of how many entries in that message were malformed (reason only, never the
 URL) — same "never trust the wire" posture as `sanitizeYtEmotes`. The client
-(`isAllowedGifUrl`, `src/lib.js`) re-checks the same host regex as defense in
+re-runs the same `isAllowedGifUrl` (`src/lib.js`) as defense in
 depth. The docs' URL-rendering contract ("must be rendered exactly as given,
 never modified") is honored throughout — accept/reject only ever decides
 whether `url` is kept, nothing ever rewrites it.
@@ -428,9 +451,9 @@ failed delete (logged `ev:'eventsub_delete_failed'`) would leave Twitch with
 two enabled subscriptions of the same type, double-delivering every event; a
 failed delete instead leaves that slot unhealthy for the next hourly retry.
 A 409 on create is treated as benign (already exists, e.g. a race with a
-prior ensure) and never fails the routine. Seven of the eight subscribed
+prior ensure) and never fails the routine. Six of the seven subscribed
 types use scopes the broadcaster already consented to, so those cost **0**
-against the account's EventSub subscription limit; the eighth,
+against the account's EventSub subscription limit; the seventh,
 `channel.moderate`, needs its own separate 8-scope re-consent before it can
 ever go healthy — see below.
 
@@ -589,68 +612,23 @@ lifetime and is never refreshed — a `not_a_scope_issue` diagnosis reflects
 the grant as of that one check, not a live guarantee, if the grant is
 revoked mid-lifetime.
 
-**`channel.channel_points_automatic_reward_redemption.add` — points-funded
-gigantify (2026-09-15, corrected from an earlier wrong-event version of this
-same branch).** An earlier version of this feature keyed a `pointsGigantify`
-gray/gold-sized row off IRC `USERNOTICE msg-id=rewardgift`. Review found that
-event is unrelated: this repo's own internal streak-coverage audit (2026-08-08)
-already classified `rewardgift` as a generic channel-points reward notice,
-never gold, no gigantify connection; and an internal gigantify investigation
-(2026-08-01) already established that emote gigantify — bits- or points-funded — never
-sets any IRC tag at all, since PRIVMSG has no `msg-id` (that tag is
-USERNOTICE-only). The `rewardgift` branch could never have fired for a real
-gigantify event. `rewardgift` now renders as its own honest gray kind
-(`rewardGift` flag, `.msg.reward-gift`, §2c) with no gigantify claim.
-
-The real signal, per that same investigation doc, is this EventSub
-subscription's `reward_type: 'gigantify_an_emote'` — same standing rule as
-`channel.bits.use` above ("EventSub subscribes only to what IRC cannot
-see"). Unlike `channel.bits.use`, it never renders its own row —
-`mapEventToRow` always returns `null` for this subType (no amount, by
-design, same precedent as the plain `redeem` row) — it only feeds the
-*same* `pendingGigantifies`/`consumePendingGigantify` correlation
-`channel.bits.use`'s dedupe uses, tagged with a `points` marker
-(`ChatHub.handleGigantifyDedupe`'s `opts.points`). A match calls
-`ChatHub.markPointsGigantify` instead of `markSuperseded`: the correlated
-PRIVMSG is mutated in place (`pointsGigantify: true`, `emote: {id, name}`)
-rather than hidden, since there's no separate gold row for it to be
-redundant with — the matched PRIVMSG *is* the row. Match extraction differs
-slightly from the bits path: the v1 event's `message.emotes[0].id` carries
-no emote name (unlike `power_up.emote.name`), so this path is always
-id-tier-only via `gigantifyRowMatches` — safe, since the text-tier fallback
-requires a non-empty name and never fires on an empty one. Every other
-`reward_type` on this subscription (`single_message_bypass_sub_mode`,
-`send_highlighted_message`, `*_sub_emote_unlock`, `message_effect`,
-`celebration`) is structured-log-only (`automatic_reward_redemption_unmapped`),
-no row — not scoped here.
-
-**No live upgrade, disclosed.** `pushMessage`'s own broadcast already sends
-the plain PRIVMSG to every already-connected client before the correlation
-can resolve, regardless of arrival order (`handleIrcData` always pushes
-first, same structural guarantee the bits path relies on) — and unlike
-`markSuperseded`'s hide (a bare CSS-class/removal patch any client can do),
-upgrading a rendered row to gold-sized needs new content (the 3.0-scale
-image) that today's `'mark'` SSE listener has no handler for. This mutation
-is ring-authoritative — any replay that re-sends the row delivers it
-upgraded — but `Last-Event-ID` resume skips already-delivered ids
-(`handleEvents` sends only `msg.id > lastId`), so an already-open client sees
-the upgrade only after a full page load, not a silent reconnect. Adding a
-live client-side patch handler is a real, bounded follow-up, deliberately
-not done in this pass.
-
-**Scope reuse, not a new scope.** `channel:read:redemptions` — same scope
-`channel.channel_points_custom_reward_redemption.add` already uses — covers
-this subscription too (Twitch's Authorization section for this type accepts
-`channel:read:redemptions` *or* `channel:manage:redemptions`); the
-broadcaster already granted the former as part of the original 5-scope
-EventSub consent. No new scope, no new re-consent is technically required
-for this subscription. It's still held back from going live until the
-pending `channel.moderate` 13-scope re-consent ("consent day") completes and
-this branch merges after it — process discipline (one coordinated EventSub
-deploy ceremony), not a scope gap. See the consent-day runbook (internal,
-unmerged branch, on `feature/eventsub-mod-attribution`) for the verify-list addition (8 subs
-enabled, one live points gigantify shows gray) once that file lands on this
-branch's ancestry.
+**Points-funded gigantify path (removed 2026-11-30).** An earlier version
+subscribed to `channel.channel_points_automatic_reward_redemption.add` v1
+(`reward.type: 'gigantify_an_emote'`) and tagged the matching PRIVMSG
+`pointsGigantify` (gray, gold-sized). The premise was wrong: on v1 Twitch
+documents that reward type as a built-in Power-up the viewer redeemed with
+Bits (`cost` 0), and production logs showed it firing alongside
+`channel.bits.use` for the same Bits gigantify. The double delivery left stray
+pending dedupe entries and, in one arrival order, showed the giant emote
+twice. `channel.bits.use` already covers every Bits gigantify, so the
+subscription, its `points` mode in `handleGigantifyDedupe`, `markPointsGigantify`,
+the `pointsGigantify` row flag and the `.points-gigantify` CSS were deleted.
+`ensureEventSubSubscriptions` only creates or repairs subscriptions that are in
+`buildDesiredSubs`; it never deletes extras. Twitch therefore keeps delivering
+the old subscription until it is deleted on Twitch's side. `handleEventSub`
+answers 2xx and does nothing for it (`mapEventToRow` returns `null` for an
+unlisted type), so it is harmless and Twitch will not revoke it for failing
+callbacks. The original entry is in `CHANGELOG.md`.
 
 **Merge-order invariant.** Per the CLAUDE.md "Standing invariants" bullet on
 EventSub scope additions, the broadcaster's single-URL 5-scope re-consent
@@ -660,8 +638,7 @@ above, just for `bits:read` instead of the original 3 scopes.
 
 **Subscribed set** (`buildDesiredSubs`): `channel.channel_points_custom_reward_redemption.add` v1,
 `channel.hype_train.begin`/`.progress`/`.end` **v2**, `channel.ad_break.begin`
-v1, `channel.bits.use` **v1**, `channel.channel_points_automatic_reward_redemption.add`
-**v1** — all with `condition: {broadcaster_user_id}`.
+v1, `channel.bits.use` **v1** — all with `condition: {broadcaster_user_id}`.
 `channel.moderate` **v2** is the one exception, needing its own two-field
 `condition: {broadcaster_user_id, moderator_user_id}` — see below. Hype Train was originally pinned to v1 — the fields actually read
 (`level`/`total`/`progress`/`goal`) are identical between versions, and v1 is
@@ -850,6 +827,7 @@ plus one `ev: 'overlay_param_reject'` log line, never a 500. `bg` backs each
 row's own background panel (a "text pill over video" look) — `html`/`body`
 themselves stay hardcoded transparent regardless of `bg`, that's not
 configurable.
+The `name` colour (chatter names) falls back to `text` when the URL omits it (`handleOverlay`), so scenes built before `name` was wired up keep their look; the builder URL always sets it.
 
 **Server TTS is split across the Worker and the DO on purpose.** `ChatHub` is
 single-threaded and owns every SSE client plus the IRC socket — awaiting a
@@ -950,13 +928,14 @@ one key, `multichat-ov-spoken` — namespaced apart from the PWA's own
 `multichat-tts-muted`/`multichat-gifs`/`multichat-token`) despite sharing an origin. Same origin + unnamespaced keys
 would let the two surfaces cross-suppress each other's spoken message ids.
 
+**Auto-reload on a new version (2026-11-28).** The overlay has no pull-to-refresh, so after a deploy OBS would keep running old overlay code. `checkVersion` (overlay script) fetches `/api/version` on every SSE open (a deploy cycles the hub, which drops and reopens the stream) and on a 5 minute timer, and reloads when `overlayReloadDue` says so: `versionMismatch` between the page's `BUILD_VERSION` and the server's `releaseVersion`, no TTS playing or queued, and no reload in the last minute (`multichat-ov-reload-at` in `localStorage`). A non-200 from `/api/version` is ignored. `persistOverlaySpoken` runs before `location.reload()`, so the reloaded page keeps the speak-once ledger and starts with an empty feed (no ring replay for the overlay) without re-speaking.
+
 **The `@` fix applies to both surfaces.** `cleanSpokenName` (`src/lib.js`)
 gains a leading-`@` strip that runs *before* the existing trailing-digit
 strip and the `<2`-char guard, falling back de-`@` → original, never empty
 (`"@Jon_123"` → `"Jon"`, `"@x"` → `"x"`, `"@"` alone stays non-empty).
-`normalizeSpokenMentions` (the original `@`-strip-only form, `/(^|\s)@(\S)/` →
-`$1$2`, still exported and unit-tested) is no longer embedded in any page: both
-surfaces now use `cleanSpokenMentions` below. Display text is never touched by
+The original `@`-strip-only helper (`/(^|\s)@(\S)/` → `$1$2`) is gone: both
+surfaces use `cleanSpokenMentions` below. Display text is never touched by
 either — spoken output only.
 
 **Spoken @mentions and the spoken word map (PWA + overlay).** One name path
@@ -1070,7 +1049,7 @@ poll a no-op"):
   cumulative-for-the-process-lifetime `reactionsSeen` counter, same
   convention as `unknownRendererCounts`.
 
-Standalone `tools/yt-reactions-probe.mjs` hits YouTube's `live_chat` page and
+Standalone `tools/archive/yt-reactions-probe.mjs` hits YouTube's `live_chat` page and
 `get_live_chat` innertube endpoint directly (independent of the poller's
 `node_modules`/patch state) so any live channel's reaction behavior can be
 checked without a broadcast of the streamer's own — extracts
@@ -1131,6 +1110,109 @@ gate; it's wired to a new `socket.addEventListener('status', ...)` listener
 Both new helpers are added to `test/bundle-gif-render.test.js`'s
 `PAGE_HELPERS['https://x/overlay?t=y']` list, so the existing esbuild-leak
 sweep and the transitive-interpolation-reference check both cover them.
+
+## 3d. YouTube Live Redirects
+
+Another YouTube channel can live-redirect its viewers into this stream, and
+this channel can redirect its own viewers away. The Data API has no event for
+it; it arrives in the innertube `get_live_chat` stream as an
+`addBannerToLiveChatCommand` action wrapping
+`liveChatBannerRenderer > contents.liveChatBannerRedirectRenderer`
+(`bannerMessage.runs`, `authorPhoto`, `inlineActionButton`). Incoming and
+outgoing share the one renderer. **The outgoing shape is verified against 11
+real captured banners** (checked 2026-10-06, `bannerType: LIVE_CHAT_BANNER_TYPE_CROSS_CHANNEL_REDIRECT`,
+sentence `"Don't miss out! People are going to watch something from <bold
+@handle>"`, button `"Go now"` with a `watchEndpoint`; fixture
+`redirect-out.json`, scrubbed). **The incoming shape is verified against a real captured banner**
+(checked 2026-10-20, same `bannerType`, sentence `"<bold @handle> and their viewers just joined.
+Say hello!"`, button `"Learn more"` with a `urlEndpoint` to a help page and
+no `watchEndpoint`; fixture `redirect-in.json`, scrubbed). The two directions
+differ only in the button endpoint.
+
+**Poller (tools/yt-poller/redirect.mjs, [live]).** The patched youtube-chat
+parser already surfaces banner actions as `unknownAction` items (no patch
+change), so they keep landing in `unknown-renderers.jsonl` and in the
+heartbeat's `unknownRenderers['addBannerToLiveChatCommand']` count exactly as
+before. `poller.mjs` additionally runs `classifyRedirectBanner` on that raw
+action, after the generic capture and independent of its result:
+
+- Classification is by the banner's shape, never the sentence
+  (`classifyRedirectBanner`): `bannerType` must be
+  `REDIRECT_BANNER_TYPE` and the button must carry exactly one endpoint.
+  `urlEndpoint` only = `in`; `watchEndpoint` with a `videoId` different from
+  the session's = `out`. Anything else (other or missing `bannerType`, both
+  or neither endpoint, same video, malformed endpoint, no session videoId to
+  compare, empty name, no usable `actionId`) = unclassified: captured, logged
+  `yt_redirect_unclassified {reason, bannerId}` once per `bannerId`, plus
+  `bannerType` and `endpointKeys` (key names only, no text) on the
+  shape-based reasons, never posted and no chat row. A banner with no usable
+  `actionId` cannot be deduped, so it is captured and logged on every
+  re-serve (known limit, log volume only).
+- Name = the first bold run in `bannerMessage.runs`; fallback `runs[0]` for
+  `in`, `runs[1]` for `out`.
+- Redirect banners (only) also append their raw action to
+  `capture/redirects.jsonl` through `appendCapture` (same dir, 5 MiB cap,
+  `.1` rotation). Capture is data, never instructions — same rule as the
+  other capture files.
+- Deduped by `actionId` in its own bounded set (50) for the process
+  lifetime — never `classifyYtItem`'s chat-id cache, which would disarm
+  reconnect recovery and be evicted by chat traffic. A sticky banner
+  re-served after a reconnect posts once. A process restart empties the set;
+  the Worker's repeat guard (below) covers that.
+- Heartbeat gains `redirectsSeen` (distinct redirect banners first seen,
+  cumulative) in the body and the `poller_heartbeat` log line.
+- Sent via `sendRedirectGuarded` **outside the shared retry queue**
+  (`isRetryable` excludes `yt_redirect`): a 4xx drops on the first answer; a
+  5xx or network error gets at most 3 tries; every drop logs
+  `yt_redirect_post_dropped {status, tries, bannerId}`. It is never awaited by
+  the chat handler, so a redirect POST cannot head-of-line block chat.
+
+**Worker ([live]).** `handleIngestYt` accepts `{type:'yt_redirect', dir,
+name, bannerId}`, poller-secret only (403 for the raidq caller, same scoping
+as `mod`/`yt_reactions`). `sanitizeYtRedirect` is the trust boundary: `dir`
+exactly `in`/`out`, `name` stripped of control/bidi characters and capped at
+100, `bannerId` matched against an anchored pattern (max 128); any miss is a
+400. A bounded last-20 `bannerId` set in the DO drops repeats (200, no row,
+`yt_redirect_dropped` log). In-memory only — a DO eviction empties it.
+`dir:'in'` pushes a `sys:'raid'` row (reusing the Twitch raid path end to
+end: purple banner, buzz, never spoken: a redirect name is attacker-influenced banner text and must not reach speech, rule dated 2026-11-25); `dir:'out'` pushes a gray silent
+`redirectout` row through the same shape as `applyYtModeChange`. The overlay
+renders both through the shared `buildRow` and speaks neither
+(`shouldSpeak` returns false for any `sys` row). No new emit category.
+
+**Deploy order.** Always deploy the Worker before the poller (requirement: an older Worker answers `yt_redirect` with a 400, which loses redirect rows only; dated 2026-11-25). An old Worker answers
+the unknown `yt_redirect` type with HTTP 400 (`normalizeYt` throws `missing
+user`). With the guard above a wrong order loses redirect rows only, never
+chat. (The poller's general retry queue still retries any other 400 forever;
+that pre-existing behavior is separate from this feature.)
+
+**Staged redirect test (raw-frame recorder).** To prove a staged incoming
+redirect is present or absent in the *anonymous* feed, run
+`tools/yt-raw-recorder.mjs` before going live. It needs no cookies, key or
+auth, posts nothing, and is not part of the poller.
+
+```
+caffeinate -i node tools/yt-raw-recorder.mjs <channelId|@handle>
+```
+
+It waits for the channel's live stream, resolves it the way the poller does
+(`/channel/<id>/live`, same regexes and first-continuation pick), and appends
+every raw `get_live_chat` response to `~/yt-raw/<videoId>.jsonl` (override the
+directory with `YT_RAW_DIR`). Lines are `{receivedAt, raw}`; each connect also
+writes `{receivedAt, page}` lines holding the parsed `ytInitialData` of the
+`/live` and `/live_chat` pages (the latter carries any banner already pinned
+before connect). After a session ends it re-resolves and waits for the next
+one. Stdout prints one heartbeat a minute: videoId, responses, bytes,
+non-chat action types seen. Network errors back off and retry; Ctrl-C closes
+the file cleanly. Recording stops, loudly, at 1 GB per file. For a quick
+smoke test against any live video: `node tools/yt-raw-recorder.mjs --video
+<videoId>`.
+
+Afterward, a redirect is present iff the file has an action key
+`addBannerToLiveChatCommand` whose banner content is
+`liveChatBannerRedirectRenderer` (the heartbeat lists it as
+`banner:liveChatBannerRedirectRenderer`). The poller's classifier sees the
+same bytes, so this answers "does the anonymous feed carry it at all".
 
 ## 4. Gap Recovery & Telemetry/Capture Sinks
 
@@ -1447,10 +1529,19 @@ sweep and the transitive-interpolation-reference check both cover them.
   mod-action pending buffer above exists specifically because delete/
   author_delete ordering does. Heartbeats bypass the queue entirely — losing
   one is meaningless.
+- **Poller boot and shutdown logs (2026-11-28)**: at boot one
+  `{ev: 'poller_boot', build, node}` line; `build` is `computeBuildId`
+  (`capture.mjs`), 12 hex chars of a sha256 over the poller directory's
+  `*.mjs` files, so a log line says which code is running (also on
+  `poller_heartbeat`, log-only, never in the POST body). On SIGTERM/SIGINT
+  the poller stops chat and the pending reconnect, flushes `retryQueue` for
+  at most 5 s (`drainForShutdown`, `retry-queue.mjs`), logs
+  `{ev: 'poller_shutdown', signal, queued, remaining}` and exits 0; a second
+  signal exits at once.
 - **Poller heartbeat log (2026-07-28)**: every 15s heartbeat cycle
   (`poller.mjs`'s top-level `setInterval`, NOT live-gated — it runs
   identically whether a stream is live or not) logs one bounded line:
-  `{ev: 'poller_heartbeat', fetched, posted, failed, dropped, status, counts,
+  `{ev: 'poller_heartbeat', build, fetched, posted, failed, dropped, status, counts,
   liveness, watchdogThresholdMin, rtt_buckets, rtt_max_ms, rtt_count,
   globalEmojiRenders, reactionsSeen, evicted, unknownRenderers}`.
   `globalEmojiRenders` (added 2026-08-20) is the non-sampled counterpart to
@@ -1468,7 +1559,7 @@ sweep and the transitive-interpolation-reference check both cover them.
   and are counted here instead of in `failed` so a poison item is
   distinguishable from a delivery problem; `status` = this cycle's own heartbeat `POST /ingest/yt` result
   (`res.ok`); `counts` = `'skip'` (no `YOUTUBE_API_KEY` or no live video id
-  — feature not configured / nothing live, matches `fetchYtCounts`'s own
+  — feature not configured / nothing live, matches `fetchYtVideoState`'s own
   no-op check), `'ok'` (counts fetched), or `'err'` (key + video id present
   but `videos.list` still came back empty — quota death, revoked key,
   malformed response; previously silent and indistinguishable from `'skip'`
@@ -1535,7 +1626,12 @@ sweep and the transitive-interpolation-reference check both cover them.
   the empty-200 watchdog counts consecutive 15 s heartbeat cycles with
   `fetched=0` (`zeroStreak`) and compares them to a threshold that liveness
   *selects* but never suppresses (suppressing would leave a dead continuation
-  with no way back to `fetchLivePage`).
+  with no way back to `fetchLivePage`). One exception to the `fetched=0` rule
+  (2026-10-31, `watchdogTick`): with the gate on and liveness `not_live`, a
+  cycle counts toward the streak whatever it fetched. A waiting room re-serves
+  its stale chat on every poll, so `fetched` stays above zero while `posted`
+  stays at zero, and without this the streak never built: the poller sat on an
+  upcoming broadcast for 6h+ while the real stream ran on another videoId.
   - **Thresholds**: `not_live` → `REDISCOVERY_MIN` = 2 min (8 cycles);
     `live` / `unknown` → `ZOMBIE_WATCHDOG_MIN` = 15 min (60 cycles; an
     ambiguous or stale (>`LIVENESS_MAX_AGE_MS`) read can only make the
@@ -1577,6 +1673,39 @@ sweep and the transitive-interpolation-reference check both cover them.
   **not** grow `backoffMs` — a real error afterward still gets the full
   exponential ramp it needs. Idle poll cost on the poller host at 20s is trivial; this
   bounds discovery lag to roughly that plus YouTube's own propagation delay.
+
+- **Multi-channel discovery** (`YT_CHANNEL_ID` as a comma-separated list;
+  `rediscovery.mjs`, wired in `poller.mjs` `discoverChannel` /
+  `maybeSwitchChannel`). Examples use placeholder ids only (`UCaaaa...`,
+  `UCbbbb...`); no real channel ids or hostnames in the repo. One id =
+  today's behavior, no walk, no `yt_discovery` line. With 2+ ids every
+  `run()` walks the list (`walkChannels`: one `fetchLivePage` per channel via
+  `probeCurrentLive`, failures isolated per channel), classifies each hit's
+  phase from `fetchYtVideoState` (`liveness.phase`: `live` = actualStartTime
+  and no actualEndTime; `upcoming` = scheduledStartTime only; `ended` =
+  actualEndTime; `unknown` = no key / failed lookup), and `selectChannel`
+  picks `live > upcoming > unknown > ended` (list order within a rank, null
+  when no candidate has a video; null reschedules at `NOT_FOUND_BACKOFF_MS`).
+  Logs one `yt_discovery {candidates:[{channelId, videoId|null, liveness}],
+  chosen:{channelId, videoId}|null, reason}`. Every failure branch lands on
+  list order with all-`unknown` liveness, never an empty list. A probe miss
+  that is not a known "channel is not live" shape (`classifyProbeMiss`)
+  adds `probe` (the probe reason, or `threw`) and `detail` to its candidate,
+  and when nobody has a video `chooseAttach` / `decideChannelSwitch` report
+  `reason: "probe_failed"` instead of `none_live`, so a failed live-page
+  fetch no longer looks like "nobody is live". Log-only; no behaviour
+  change. While attached
+  to a not-live video the rediscovery probe also walks the OTHER channels
+  (`decideChannelSwitch`): a strictly higher-ranked live/upcoming candidate
+  stops the session with `liveness probe: channel switch` (same
+  stop -> `end` -> `run()` teardown as `videoId changed`; no gap recovery
+  against the old videoId). Attached-and-live never probes; two live at once
+  never switches (`multiple_live`). Without `YOUTUBE_API_KEY` all liveness is
+  `unknown` (one warning per process), so only list order and the
+  not-found/ended paths move the poller. `yt_session_start` /
+  `yt_session_end` carry `channelId`; the heartbeat is unchanged. Cost: N
+  `fetchLivePage` per `run()` while offline (20 s cadence) and N-1 per
+  probe, plus one `videos.list` unit per hit.
 
 - **48px custom emoji thumbnail**: the `youtube-chat` parser patch
   (`patches/youtube-chat+2.2.0.patch`, `parseMessages`) now prefers the 48px
@@ -1671,7 +1800,11 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   structurally cannot reach the synthesizer. Pending utterances cap at 3
   (`enqueueCapped`, drop-oldest). A 10s pause/resume keepalive works around a
   Chrome long-utterance auto-pause bug; it restarts on page reload *and* on SSE
-  reconnect (`3191b8a`, `4ae441c`).
+  reconnect (`3191b8a`, `4ae441c`). The keepalive is skipped on Android
+  (`TTS_IS_ANDROID` in `startKeepalive`) because `pause()` ends the utterance
+  there (2026-11-25). `speakNext` holds the utterance in `currentUtter` and
+  arms a stall timer (`ttsStallMs`, `src/lib.js`) that skips a line with no
+  end event.
 - **Read-Out-Loud redeem row**: a Twitch PRIVMSG carrying a
   `custom-reward-id` tag has that id parsed as `rewardId` (`parsePrivmsg`).
   `pushMessage` logs `{ev:'custom_reward_seen', rewardId, login}` for every
@@ -1774,8 +1907,7 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   inline-block capped at 60% of the row width with `text-overflow: ellipsis`
   (the full name stays one tap away in the name sheet; an overlong name also
   clips its verified tick and colon, there is no DOM wrapper because the golden
-  fixture pins the single-text-node shape). On gold rows (`.paid`,
-  `.points-gigantify`) the badge turns `display: inline` so it is glued to the
+  fixture pins the single-text-node shape). On gold rows (`.paid`) the badge turns `display: inline` so it is glued to the
   first characters of the name, and a long name wraps in full. `buildRow` is
   shared with the overlay, whose layout is untouched (its CSS block has no such
   rule).
@@ -1801,6 +1933,42 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   element on close. The pointer cursor is `#feed .user` only (sheet rows are
   not tappable); sheet colors are `:root` tokens (`--sheet-bg`,
   `--sheet-border`).
+- **Nicknames (PWA sheet, PWA + overlay display, 2026-11-27)**: the streamer
+  can give a chatter a nickname from the name sheet (long-press a name, or
+  open the sheet and use the nickname field). Keyed by `userKeyOf`
+  (`tw:<login>` / `yt:<authorId>`), never display name. `POST /nick` (view
+  secret only) forwards to the DO `handleNickSet`, which runs `cleanNick`
+  (trim, collapse whitespace, drop control, zero-width and bidi format
+  chars, cap at `NICK_MAX_LEN` code points; empty removes), checks the key
+  with `isNickKey`, and persists the map in `ctx.storage` under
+  `NICK_STORAGE_KEY` (at most `NICK_MAX_ENTRIES` keys; a new key past the cap
+  gets 409 `full`, edits and removals still work). A failed storage write
+  returns 500 `storage` and leaves the in-memory maps unchanged (2026-11-30). `pushMessage` stamps
+  `msg.nick` from the map; `msg.user` stays the real name. A set also
+  updates matching ring entries in place and broadcasts a transient `nick`
+  SSE event `{key, nick}`; `relabelRow` relabels rendered rows. A client
+  that missed the event keeps the old label on already-rendered rows until
+  reload, new rows are right. Not nicknamed: `sys` rows (redeem, raid,
+  mod-action rows). @mentions (2026-11-29): "@handle" in a message body is
+  shown and spoken as "@nickname". `stampAts` puts `msg.ats`
+  (`{ '<handle, lowercased>': '<nickname>' }`, built by `mentionNicks`) on a
+  message that mentions a nicknamed chatter of the same platform;
+  `appendWithMention` swaps the text and `cleanSpokenMentions` the speech. A
+  Twitch login always resolves. The display name where it differs, and the
+  YouTube handle, are learned from that chatter's own messages (`learnAtName`,
+  at set time from the ring and on each later message) and persisted under
+  `NICK_NAMES_STORAGE_KEY`, so a YouTube mention resolves only once the
+  nicknamed chatter has been seen under that name. A failed write of a
+  learned name logs `nick_names_put_failed` and is retried on the next
+  message from any nicknamed chatter (`saveNickNames`, 2026-11-30). Limits: a mention is one
+  token without spaces, and a row already on screen keeps its old mention
+  text until reload (the ring is restamped, so a reload is right). TTS: the nick goes
+  through `spokenSenderName`, so the curse check and say-as still apply (a
+  curse-word nick is spoken as "someone"). Trust: the view secret can now
+  write nicknames that appear on the stream overlay, and display is not
+  curse-filtered (only speech is); rotating the view secret is the remedy.
+  iOS: long-press opens the sheet, but the keyboard needs one tap on the
+  field because the press timer is not a user gesture.
 - **Name/text spacing**: PWA `.user` carries `margin-right: 4px` (as the
   overlay already did) so rows read "name: text" with a visible gap; the row
   text itself is unchanged.
@@ -1817,9 +1985,21 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
    than a feature branch — this is the scratch-worktree-pinned-to-`main`
    pattern step 4's rollback path below already uses. After a successful
    `wrangler deploy`, retag: `git tag -f deployed/multichat && git push -f
-   origin deployed/multichat`. The gate isn't done until `git push origin
+   origin deployed/multichat` (`scripts/deploy.sh` does this itself, after
+   verification). The gate isn't done until `git push origin
    main` too — a deployed-but-unpushed `main` leaves the next session's
    diff review pointed at a baseline nobody else can see.
+   In the monorepo this worker also has a row in `scripts/deploy-targets`
+   (2026-11-12), so `scripts/deploy.sh`, run from this directory on `main`,
+   can do the deploy, the retag and a two-pass `/api/version` check of
+   `releaseVersion` and `commit`. Since 2026-11-25 it follows the tag
+   convention in `CLAUDE.md`: it creates `rollback-YYYY-MM-DD` at the commit
+   `deployed/multichat` points at before `wrangler deploy` (never moving an
+   existing one; since 2026-11-30 a later deploy on the same day gets
+   `rollback-YYYY-MM-DD-2`, `-3`, ... and the script prints which), and moves `deployed/multichat` only after both version
+   checks pass. On a failed check it exits non-zero with `deployed/multichat
+   NOT moved` and prints the command to run by hand. It proves the edge
+   script only; the DO adoption check in `CLAUDE.md` still applies.
 3. **Poller (`tools/yt-poller/`) rollout** — the poller runs on an
    always-on host outside Cloudflare (your compose host), in a Docker Compose
    stack directory of your choosing. It is **rsync'd from this repo, never

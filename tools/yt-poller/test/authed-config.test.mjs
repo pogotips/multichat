@@ -34,6 +34,12 @@ describe('resolveDifftestConfig', () => {
     expect(resolveDifftestConfig({ YT_CHANNEL_ID: 'UCxxxx', POLL_SECONDS: '30' }).pollSeconds).toBe(30);
   });
 
+  it('rejects a non-finite or non-positive POLL_SECONDS', () => {
+    for (const bad of ['abc', '0', '-5', 'Infinity', 'NaN']) {
+      expect(() => resolveDifftestConfig({ YT_CHANNEL_ID: 'UCxxxx', POLL_SECONDS: bad })).toThrow(/POLL_SECONDS/);
+    }
+  });
+
   it('leaves channelId null when YT_CHANNEL_ID is unset', () => {
     expect(resolveDifftestConfig({}).channelId).toBeNull();
   });

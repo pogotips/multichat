@@ -190,7 +190,7 @@ const ESBUILD_RUNTIME_HELPERS = ['__name', '__publicField', '__decorateClass', '
 
 const PAGE_HELPERS = {
   'https://x/#t=x': ['roleClass', 'emitCategory', 'isEmittable', 'resolveToken', 'cleanSpokenName', 'spokenCurseKey', 'isSpokenCurse', 'bleepSpokenText', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'formatUtterance', 'translateRequestText', 'translateLabel', 'markMatchesQueueItem', 'nextTtsMode', 'chatSpeakSkipReason', 'formatChatUtterance', 'readoutUtterance', 'enqueueSpeechItem', 'parseTtsCommand', 'applyTtsCommand', 'formatCount', 'pullPhase', 'versionMismatch', 'createPullGate', 'isClientStale', 'supersedeSocket', 'shouldSendClientError', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reconnectBackoffMs', 'shouldForceYtReconnect', 'createSeenIdGate', 'detectReplayGap', 'userKeyOf', 'createMessageStore', 'parseAmountNumber', 'splitAmountCurrency', 'summarizeGold', 'sheetStats', 'copyHandle', 'writeClipboard', 'stripEmoteRanges', 'stripControlChars', 'stripUrls', 'isTtsBotName', 'translateRetryable', 'readFeedCursor', 'createFeedCursor'],
-  'https://x/overlay?t=y': ['roleClass', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reactionSpawnUnits', 'spawnReactionParticle', 'cleanSpokenName', 'spokenCurseKey', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'stripControlChars', 'stripUrls', 'collapseRepeatedChars', 'sanitizeSpokenBody', 'formatUtterance', 'formatOverlayUtterance', 'formatOverlayChatUtterance', 'enqueueCapped', 'supersedeSocket', 'markMatchesQueueItem', 'shouldSendClientError', 'reconnectBackoffMs', 'shouldForceYtReconnect'],
+  'https://x/overlay?t=y': ['roleClass', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reactionSpawnUnits', 'spawnReactionParticle', 'cleanSpokenName', 'spokenCurseKey', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'stripControlChars', 'stripUrls', 'collapseRepeatedChars', 'sanitizeSpokenBody', 'formatUtterance', 'formatOverlayUtterance', 'formatOverlayChatUtterance', 'enqueueCapped', 'supersedeSocket', 'markMatchesQueueItem', 'shouldSendClientError', 'reconnectBackoffMs', 'versionMismatch', 'overlayReloadDue', 'shouldForceYtReconnect'],
   'https://x/overlay/config?t=y': ['roleClass', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow'],
 };
 
@@ -339,12 +339,6 @@ describe('spoken-name helpers are interpolated on the pages that speak (minified
       expect(script, `${url} :: ${name}`).toMatch(new RegExp('function\\s+' + name + '\\s*\\('));
     }
     expect(script).toContain('const TTS_SAY_AS = {"Word":"wurd"}');
-  });
-
-  it('overlay no longer carries the old @-strip-only mention helper', async () => {
-    const mod = await import(bundlePath);
-    const script = await extractScript(mod.default, 'https://x/overlay?t=y', SAY_AS_ENV);
-    expect(script).not.toMatch(/function\s+normalizeSpokenMentions\s*\(/);
   });
 });
 

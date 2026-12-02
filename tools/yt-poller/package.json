@@ -5,7 +5,7 @@
   "type": "module",
   "main": "poller.mjs",
   "scripts": {
-    "start": "node poller.mjs",
+    "start": "node --max-http-header-size=65536 poller.mjs",
     "postinstall": "patch-package"
   },
   "dependencies": {

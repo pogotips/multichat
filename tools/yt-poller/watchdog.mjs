@@ -83,7 +83,14 @@ export function selectWatchdogThreshold({ gateEnabled, liveness }) {
 // WHICH path (probe-triggering vs the zombie backstop) gets taken.
 export function watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled }) {
   if (!liveChatSessionActive) return { zeroStreak: 0, fired: false, event: null };
-  if (cycleFetched !== 0) return { zeroStreak: 0, fired: false, event: null };
+  // 2026-10-31 waiting-room fix: a waiting room re-serves its stale chat on
+  // every poll, so fetched stays >0 while posted stays 0 and the not_live
+  // streak never built. The poller sat pinned to an upcoming broadcast for 6h+
+  // while the real stream ran. A positive not_live read counts toward the
+  // rediscovery cadence regardless of fetched: the probe is read-only and only
+  // tears down on a genuinely changed videoId.
+  const notLiveCadence = gateEnabled && liveness === 'not_live';
+  if (cycleFetched !== 0 && !notLiveCadence) return { zeroStreak: 0, fired: false, event: null };
   const nextZeroStreak = zeroStreak + 1;
   const { cycles } = selectWatchdogThreshold({ gateEnabled, liveness });
   if (nextZeroStreak >= cycles) {

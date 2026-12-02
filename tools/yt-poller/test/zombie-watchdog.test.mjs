@@ -216,3 +216,28 @@ describe('round-3 audit: liveness freshness bound', () => {
     expect(fires).toEqual([]); // did NOT fire at the rediscovery cadence the stale sample would have implied
   });
 });
+
+// 2026-10-31 waiting-room fix: replay keeps fetched>0 with nothing new;
+// not_live must still reach yt_rediscovery on cadence.
+describe('not_live rediscovery with nonzero fetched (waiting-room replay)', () => {
+  it('fires yt_rediscovery at REDISCOVERY_CYCLES even when every cycle fetched stale replay items', () => {
+    let zeroStreak = 0;
+    const fired = [];
+    for (let i = 1; i <= REDISCOVERY_CYCLES; i++) {
+      const r = realWatchdogTick({ liveChatSessionActive: true, zeroStreak, cycleFetched: 15, liveness: 'not_live', gateEnabled: true });
+      zeroStreak = r.zeroStreak;
+      if (r.fired) fired.push(r.event);
+    }
+    expect(fired).toEqual(['yt_rediscovery']);
+  });
+
+  it('live path still resets the streak on nonzero fetched', () => {
+    const r = realWatchdogTick({ liveChatSessionActive: true, zeroStreak: 5, cycleFetched: 15, liveness: 'live', gateEnabled: true });
+    expect(r).toEqual({ zeroStreak: 0, fired: false, event: null });
+  });
+
+  it('gate_off path still resets the streak on nonzero fetched', () => {
+    const r = realWatchdogTick({ liveChatSessionActive: true, zeroStreak: 5, cycleFetched: 15, liveness: 'not_live', gateEnabled: false });
+    expect(r).toEqual({ zeroStreak: 0, fired: false, event: null });
+  });
+});

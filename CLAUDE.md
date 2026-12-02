@@ -14,7 +14,7 @@ This file provides guidance to Claude Code when working in this directory.
 
 Merges Twitch + YouTube live chat into a single dark, mobile SSE feed for viewing on a phone during IRL streams. Single named Durable Object (`ChatHub`, id `"main"`) holds an outbound anonymous WebSocket to Twitch IRC and fans messages out over Server-Sent Events. YouTube has no poller inside the Worker — an external script in `tools/yt-poller/` posts normalized messages to `/ingest/yt`.
 
-**State is in-memory only** (ring buffer of last 200 messages + monotonic id counter seeded from `Date.now()`). No `ctx.storage` persistence for chat state — if the DO evicts, connected clients just pick up live messages going forward. DO alarms are used only for the reconnect watchdog (while clients attached) and idle-disconnect (after last client leaves, ~2 min).
+**State is in-memory only** (ring buffer of last 200 messages + monotonic id counter seeded from `Date.now()`). No `ctx.storage` persistence for chat state — if the DO evicts, connected clients just pick up live messages going forward. DO alarms are used only for the reconnect watchdog (while clients attached) and idle-disconnect (after last client leaves, ~2 min). Nicknames are the one exception: the nickname map is persisted in `ctx.storage` under `NICK_STORAGE_KEY`, capped at `NICK_MAX_ENTRIES` entries (one storage value stays under the per-value limit; added 2026-11-27), plus the names those chatters are @mentioned by under `NICK_NAMES_STORAGE_KEY` (added 2026-11-29).
 
 ## Routes
 
@@ -26,14 +26,17 @@ Merges Twitch + YouTube live chat into a single dark, mobile SSE feed for viewin
 | `GET /overlay/config` | `?t=<MULTICHAT_OVERLAY_SECRET>` | Builder page for the `/overlay` URL — never added to an OBS scene itself. |
 | `POST /tts` | `?t=<MULTICHAT_OVERLAY_SECRET>` only | Server TTS (Workers AI) for the overlay — real-money endpoint, DO-gated (kill switch, 20/min, 25k chars/day). |
 | `POST /translate` | `?t=<MULTICHAT_VIEW_SECRET>` only (overlay secret rejected) | Tap-to-translate for the PWA (Workers AI, DO-gated 10/min, 8,000 neurons/day) |
+| `POST /nick` | `?t=<MULTICHAT_VIEW_SECRET>` only (overlay secret rejected) | Set or clear a chatter nickname from the PWA name sheet. Shown and spoken on the PWA and the overlay; stored in the DO. See `docs/ARCHITECTURE.md` section 5 "Nicknames". |
 | `POST /overlay/admin` | `?t=<MULTICHAT_OVERLAY_SECRET>` only | TTS kill-switch toggle. Briefly unauthenticated (2026-08-27), gate restored the same day — shares the overlay secret with `/tts`/`/overlay/config` rather than a separate `MULTICHAT_ADMIN_SECRET` (retired, not checked anywhere). See §3b. |
 | `POST /ingest/yt` | `X-Multichat-Secret: <MULTICHAT_INGEST_SECRET>` **or** `<MULTICHAT_RAIDQ_INGEST_SECRET>` header | YouTube poller ingest, or an optional external membership-renewal cron |
 | `POST /eventsub/callback` | `Twitch-Eventsub-Message-Signature` (HMAC-SHA256 vs `EVENTSUB_SECRET`) | Twitch EventSub webhook — redemptions, hype train, ad break, mod-action attribution. **First public unauthenticated route** in this Worker; see `docs/ARCHITECTURE.md` §3a for the full verification spec. |
 | `POST /client-error` | `?t=<MULTICHAT_VIEW_SECRET>` **or** `<MULTICHAT_OVERLAY_SECRET>` (`requireEventsToken`) | Client-side error beacon (PWA + overlay `onmessage` handler) — session-capped at `CLIENT_ERROR_SEND_MAX` (5) sends so a looping error can't spam the endpoint/log. |
-| `GET /api/version` | none | `{ releaseVersion }`, `no-store` |
+| `GET /api/version` | none | `{ releaseVersion, commit }`, `no-store`. `commit` is `env.COMMIT_SHA`, set by `scripts/deploy.sh` and absent after a plain `wrangler deploy` |
 | `GET /manifest.webmanifest` | none | PWA manifest, `application/manifest+json`, `no-store` |
 | `GET /icon-180.png` / `/icon-192.png` / `/icon-512.png` | none | PWA icons, embedded base64, `public, max-age=31536000, immutable` |
 | `GET /favicon.ico` | none | 32x32 PNG (browsers accept PNG bytes at a `.ico` path, no real `.ico` container), embedded base64, resized offline from `ICON_180_B64` — `public, max-age=86400` (shorter than the PWA icons above: every tab/bookmark/history entry fetches this, not just an installed PWA). Linked from all 3 served pages (`<link rel="icon" href="/favicon.ico">`), never touches the DO. |
+
+`GET /`, `GET /overlay`, `GET /api/version` and `GET /manifest.webmanifest` are rate limited per IP through the optional `RATE_LIMITER` binding (120 per 60 s per Cloudflare location, set in `wrangler.jsonc`): 429 with `retry-after`, and it fails open (no binding or a binding error lets the request through). Never add it to `/events`, `/eventsub/callback` or `/ingest/yt`. Protects: phone reconnects on bad cellular, Twitch deliveries, the poller (added 2026-11-28).
 
 ## Full architecture & operations doc
 
@@ -79,6 +82,13 @@ These hold across sessions — do not relax them without discussion:
   events view: expand a recent DO event (entrypoint ChatHub) and read
   `$workers.scriptVersion.id` — ringFloor no longer proves it and free-text
   search is blind for this worker (2026-10-13); force a cycle only if stale.
+  The same field is readable without the dashboard (since 2026-11-28):
+  `POST /client/v4/accounts/<account>/workers/observability/telemetry/query`
+  with `view: 'events'` and filters `$workers.scriptName eq multichat` and
+  `$workers.executionModel eq durableObject`, using an API token that has
+  Workers Observability read (the wrangler OAuth login has no such scope and
+  gets 403). Compare `$workers.scriptVersion.id` on the newest events with
+  the deploy's version id.
   Edge check: unauthenticated `GET /api/version` proves the edge script only,
   never DO adoption.
   Adoption timing is variable, not instant and not reliably slow either — 2026-08-05's deploy didn't land in
@@ -91,6 +101,11 @@ These hold across sessions — do not relax them without discussion:
   `deployed/multichat` move to the new commit.** A rollback is then always
   `wrangler deploy` from the `rollback-YYYY-MM-DD` tag, regardless of
   whether `deployed/multichat` itself got repointed correctly.
+  `scripts/deploy.sh` does both steps since 2026-11-25. Since 2026-11-30 a
+  later deploy on the same day gets `rollback-YYYY-MM-DD-2`, `-3`, ...: the
+  highest suffix is the newest, and the script's `rollback tag <name> ->
+  <commit>` line names the one that deploy made (the name is shared across
+  workers, so read that line rather than guessing).
 - **Commits stage explicit paths only — never `git add -A` / `git add .`
   from the monorepo root.** (2026-08-02 incident: a version bump staged
   dozens of unrelated sibling workers + two embedded repos, needed a
@@ -162,7 +177,7 @@ Setup: `wrangler r2 bucket create multichat-capture`, then add a 30-day lifecycl
 
 ## Twitch GIF chat images (Twitch only, worker-only change, no poller)
 
-Twitch's `gifs` IRC tag (`<start>-<end>|<gifID>|<gifURL>[,...]`, docs dated 2026-07-31, zero-based body indices like `emotes`) renders inline the same way native emotes do — spliced into the shared `renderText()` walker (`mergeAnnotations`, `src/lib.js`) as a default-on `<img class="gif">` (max-height 96px, rounded). Server-side host allowlist (`https:` + `/^media\d*\.giphy\.com$/`, `sanitizeGifs`/`isAllowedGifHost` in `src/worker.js`) mirrors the YouTube emoji allowlist's degrade-not-drop shape: a rejected host drops the url and renders the bracketed alt text as plain gray `.gif-alt` text instead, never the whole row. The client's `#gifsToggle` (default on, `localStorage` key `multichat-gifs`) is the PWA-only bandwidth toggle — off shows a tappable `[GIF]` chip that loads the image only on tap, since Twitch forbids picking a smaller GIF rendition and IRL cellular data isn't free. GIF rows carry no `kind`, so they're excluded from TTS/buzz exactly like a plain chat message. The overlay has its own `gifAlt` config param (`OVERLAY_PARAM_SPEC`, default **on**, set via `/overlay/config`) that forces GIF rows to render as alt text only until a scene operator explicitly sets `gifAlt=off` per scene — separate from `#gifsToggle`; the PWA default (eager image, on) is unaffected either way. Full spec (wire format, malformed-entry skip reasons, structured logging shape) in `docs/ARCHITECTURE.md` §2c/§3.
+Twitch's `gifs` IRC tag (`<start>-<end>|<gifID>|<gifURL>[,...]`, docs dated 2026-07-31, zero-based body indices like `emotes`) renders inline the same way native emotes do — spliced into the shared `renderText()` walker (`mergeAnnotations`, `src/lib.js`) as a default-on `<img class="gif">` (max-height 96px, rounded). Server-side host allowlist (`https:` + `/^media\d*\.giphy\.com$/`, `sanitizeGifs` in `src/worker.js` calling `isAllowedGifUrl` in `src/lib.js`) mirrors the YouTube emoji allowlist's degrade-not-drop shape: a rejected host drops the url and renders the bracketed alt text as plain gray `.gif-alt` text instead, never the whole row. The client's `#gifsToggle` (default on, `localStorage` key `multichat-gifs`) is the PWA-only bandwidth toggle — off shows a tappable `[GIF]` chip that loads the image only on tap, since Twitch forbids picking a smaller GIF rendition and IRL cellular data isn't free. GIF rows carry no `kind`, so they're excluded from TTS/buzz exactly like a plain chat message. The overlay has its own `gifAlt` config param (`OVERLAY_PARAM_SPEC`, default **on**, set via `/overlay/config`) that forces GIF rows to render as alt text only until a scene operator explicitly sets `gifAlt=off` per scene — separate from `#gifsToggle`; the PWA default (eager image, on) is unaffected either way. Full spec (wire format, malformed-entry skip reasons, structured logging shape) in `docs/ARCHITECTURE.md` §2c/§3.
 
 ## YouTube parity (custom emojis, mod actions)
 
@@ -196,7 +211,16 @@ render mapping, the mod-attribution ownership rule — in
 | `wrangler dev` | Local development server |
 | `wrangler deploy` | Deploy to Cloudflare |
 | `npm test` | Run vitest — worker's IRC tag parsing/normalization (pure functions) plus the yt-poller's own test suite. Includes `test/bundle-gif-render.test.js`, which shells out to `wrangler deploy --dry-run` — needs `wrangler.jsonc` present (gitignored, see Setup below) |
-| `npm run test:gate` | Real-workerd ingest-gate harness (`@cloudflare/vitest-pool-workers`) — DO input-gate dispatch probe, not part of `npm test` |
+| `npm run test:gate` | Real-workerd ingest-gate harness (`@cloudflare/vitest-pool-workers`) — DO input-gate dispatch probe, not part of `npm test`. Runs on compatibility date 2026-08-22, older than production, because the pool's workerd refuses newer dates (see the comment in `vitest.workers-pool.config.mjs`, 2026-11-29) |
+
+**Never add a non-function, non-class named export to `src/worker.js`**
+(2026-11-28). Protects: local `wrangler dev`. workerd refuses to boot an entry
+module with one (`Incorrect type for map entry '<NAME>'`), while production
+accepts it, so the break is silent until someone needs a local smoke test.
+Constants that tests need go in `src/lib.js`. `test/entry-exports.test.js`
+guards this. History: three numeric exports broke local dev from 2026-11-12
+until they moved to `lib.js` on 2026-11-28 (see `docs/ARCHITECTURE.md`,
+"`src/worker.js` (entry module) vs `src/lib.js`").
 
 **Dependency versions:** any edit to `package.json` or `tools/yt-poller/package.json`
 versions must be followed in the same session by
@@ -234,7 +258,20 @@ wrangler secret put MULTICHAT_OVERLAY_SECRET
 ```
 `MULTICHAT_OVERLAY_SECRET` unset (or no `ai` binding) degrades the same way as every other optional feature here — `/overlay/config`, `/tts`, and `/overlay/admin` 401/204 rather than 500, chat is unaffected. Full design (the Worker/DO TTS split, ceilings, mod-action queue drop, replay-tag semantics) in `docs/ARCHITECTURE.md` §3b.
 
+**Rate limit (optional):** add a `ratelimits` entry next to the `ai` binding to rate limit the four unauthenticated page and metadata routes per IP (omit it and nothing is limited):
+```jsonc
+"ratelimits": [
+	{
+		"name": "RATE_LIMITER",
+		"namespace_id": "1010",
+		"simple": { "limit": 120, "period": 60 }
+	}
+],
+```
+
 **OBS Browser Source settings** for the overlay: *Shutdown source when not visible* **OFF** (the SSE connection and TTS speak-once ledger need to stay alive across scene switches — turning this on would silently re-speak the backlog on every switch back), *Control audio via OBS* **ON** (so the TTS audio routes through OBS's own mixer instead of the system's).
+
+The overlay reloads itself when the server version changes (added 2026-11-28): `checkVersion` fetches `/api/version` on every stream open and every 5 minutes, and `overlayReloadDue` decides. It never reloads while TTS is speaking or queued, and at most once a minute (a `localStorage` timestamp), so a bad rollout cannot loop. The speak-once ledger is saved first, so a reload starts with an empty feed and does not re-speak anything.
 
 `TWITCH_CHANNEL` is set in `wrangler.jsonc` `vars`.
 `TWITCH_BROADCASTER_ID` is also a `wrangler.jsonc` var (configured in `wrangler.jsonc`,
@@ -308,7 +345,7 @@ until Twitch itself revokes them (`notification_failures_exceeded`) or they're
 proactively replaced. **Rotation procedure: delete all EventSub subscriptions
 first** (`DELETE helix/eventsub/subscriptions?id=...` for each, via an app
 token), *then* `wrangler secret put EVENTSUB_SECRET` with the new value —
-`ensureEventSubSubscriptions` recreates all eight with the new secret on the
+`ensureEventSubSubscriptions` recreates all seven with the new secret on the
 next client attach. Never rotate the secret before deleting the old subs, or
 there's a window where 403s pile up against dead subscriptions instead of a
 clean cutover.
@@ -323,6 +360,8 @@ clean cutover.
 5a. Pull-to-refresh (installed PWA only — Add to Home Screen first, `display-mode: standalone`): pull down from the top of the feed past ~70px and release — indicator shows "release to refresh", then reconnects live (same behavior as toggling airplane mode briefly). Bump `RELEASE_VERSION` in `src/worker.js`, redeploy, pull again with the old tab still open — confirm a full page reload instead of a silent reconnect. Interrupt a drag mid-gesture (e.g. switch app) — confirm the indicator doesn't stick.
 5b. Topbar refresh button removed (2026-09-22) — pull-to-refresh (5a) is the only manual trigger now. Watchdog: leave the app backgrounded past the ~60s stale threshold and foreground it — reconnects silently, no buzz on any platform.
 5c. Reload keeps the feed (2026-10-18): with chat flowing, force a full reload (swipe-kill the installed app and reopen, or the 5a version-mismatch reload) — the feed comes back showing the rows from before the reload (up to the hub's 200-entry ring), no buzz, no TTS, no gray row. Then leave it closed 30+ min with no new chat and reopen — it starts empty with no gray row. A gray "reconnected, some messages may be missing" row on reload is correct only if 200+ messages landed while it was closed or the hub restarted.
+5d. Nicknames (2026-11-27): long-press a name on the phone (about half a second, finger still) -> the name sheet opens on the nickname field. Save -> the phone feed, the sheet rows and the OBS overlay relabel live, and the next message from that chatter is spoken with the nickname. Clear the field and save -> the real name returns everywhere. A quick tap on a name still opens the sheet as before. Scrolling the feed with a finger that starts on a name does not open it. With a nickname set, a message from another chatter that contains "@<that chatter's handle>" shows "@<nickname>" on the phone and the overlay and is spoken with the nickname (Twitch right away; YouTube after the nicknamed chatter's next message).
+5e. Overlay auto-reload (2026-11-28): load `/overlay?t=<overlay-secret>` in a browser with the console open. Bump `RELEASE_VERSION` in `src/worker.js` locally and restart `wrangler dev` (or deploy). The page reloads by itself on the next stream reconnect or within 5 minutes, without re-speaking anything. A second version change inside one minute does not reload again. While TTS is playing, the reload waits for the next check.
 6. EventSub (needs [`twitch-cli`](https://github.com/twitchdev/twitch-cli),
    `brew install twitch-cli`): with `wrangler dev` running and a **throwaway
    dev-only** `EVENTSUB_SECRET` in `.dev.vars` (never the prod value):

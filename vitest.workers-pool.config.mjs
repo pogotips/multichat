@@ -22,6 +22,13 @@ export default defineConfig({
       // before making a (mocked) fetch call; MULTICHAT_INGEST_SECRET matches
       // what handleIngestYt's auth check expects.
       miniflare: {
+        // ponytail: the gate runs on an older compatibility date than
+        // production. The newest @cloudflare/vitest-pool-workers (0.23.0,
+        // 2026-10-07) ships a workerd that refuses any date after 2026-08-22,
+        // and wrangler.jsonc has been at 2026-11-24 since 2026.11.29.3, so
+        // without this the runtime does not start. Delete this line once a
+        // pool release supports the wrangler.jsonc date (2026-11-29).
+        compatibilityDate: '2026-08-22',
         bindings: {
           TWITCH_CLIENT_ID: 'gate-test-client-id',
           TWITCH_CLIENT_SECRET: 'gate-test-client-secret',

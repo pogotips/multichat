@@ -92,13 +92,6 @@ describe('M2: irc_line_error is capped per window', () => {
 describe('M3: a failing gigantify step keeps the plain row', () => {
   const cases = [
     {
-      label: 'markPointsGigantify throws after setting fields',
-      sabotage: (hub) => {
-        hub.consumePendingGigantify = () => ({ points: true, emoteId: 'e1', emoteName: 'Kappa' });
-        hub.markPointsGigantify = (entry) => { entry.pointsGigantify = true; entry.emote = { id: 'e1', name: 'Kappa' }; throw new Error('boom'); };
-      },
-    },
-    {
       label: 'markSuperseded throws after setting superseded',
       sabotage: (hub) => {
         hub.consumePendingGigantify = () => ({ emoteId: 'e1', emoteName: 'Kappa', ts: 1 });
@@ -127,7 +120,6 @@ describe('M3: a failing gigantify step keeps the plain row', () => {
     }
     expect(hub.ring.map((m) => m.text)).toEqual(['plain one', 'plain two']);
     for (const row of hub.ring) {
-      expect(row).not.toHaveProperty('pointsGigantify');
       expect(row).not.toHaveProperty('superseded');
       expect(row).not.toHaveProperty('emote');
     }
@@ -139,10 +131,10 @@ describe('M3: a failing gigantify step keeps the plain row', () => {
     const real = hub.consumePendingGigantify.bind(hub);
     let first = true;
     hub.consumePendingGigantify = (...a) => {
-      if (first) { first = false; return { points: true, emoteId: 'e1', emoteName: 'K' }; }
+      if (first) { first = false; return { emoteId: 'e1', emoteName: 'K', ts: 1 }; }
       return real(...a);
     };
-    hub.markPointsGigantify = (entry) => { entry.pointsGigantify = true; throw new Error('boom'); };
+    hub.markSuperseded = (entry) => { entry.superseded = true; throw new Error('boom'); };
     const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       hub.handleIrcData([mk(1), mk(2)].join('\r\n'));
@@ -151,7 +143,7 @@ describe('M3: a failing gigantify step keeps the plain row', () => {
       spy.mockRestore();
     }
     expect(hub.ring).toHaveLength(2);
-    expect(hub.ring[0]).not.toHaveProperty('pointsGigantify');
+    expect(hub.ring[0]).not.toHaveProperty('superseded');
   });
 });
 

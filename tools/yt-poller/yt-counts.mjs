@@ -43,12 +43,10 @@ function videosListUrl(videoId, apiKey) {
   return `https://www.googleapis.com/youtube/v3/videos?part=liveStreamingDetails,statistics&id=${encodeURIComponent(videoId)}&key=${encodeURIComponent(apiKey)}`;
 }
 
-// Single videos.list call (1 quota unit), used by both fetchYtCounts (below,
-// unchanged public contract) and fetchYtVideoState (the liveness-aware entry
-// point poller.mjs actually calls each heartbeat cycle). Never call both
-// fetchYtCounts and fetchYtVideoState for the same cycle — that would spend
-// two quota units for one call's worth of data; both already come back in
-// the same liveStreamingDetails/statistics response.
+// Single videos.list call (1 quota unit), used by fetchYtVideoState (the
+// entry point poller.mjs calls each heartbeat cycle). Counts and liveness
+// both come back in the same liveStreamingDetails/statistics response, so
+// one call per cycle is enough.
 //
 // Returns:
 //   { ok: true,  status, item }   — 200, item is the parsed items[0] or null if items was empty
@@ -95,24 +93,24 @@ function livenessFromPresentDetails(lsd) {
   return 'live';
 }
 
-// UNCHANGED public contract — every existing caller/test keeps working
-// byte-for-byte. Returns null (never an empty object) whenever apiKey or
-// videoId is absent (silent no-op: no key = feature not configured, no
-// videoId = nothing live), the HTTP call fails outright, or the response
-// carries no usable numeric field. fetchImpl is injectable for tests.
-export async function fetchYtCounts(videoId, apiKey, { fetchImpl = fetch, timeoutMs = YT_COUNTS_TIMEOUT_MS } = {}) {
-  if (!apiKey || !videoId) return null;
-  const { ok, item } = await requestVideosList(videoId, apiKey, { fetchImpl, timeoutMs });
-  if (!ok || !item) return null;
-  return countsFromItem(item);
+// Pure: four-way phase of a video for multi-channel discovery
+// (rediscovery.mjs selectChannel). Finer than livenessFromPresentDetails —
+// it splits the not_live bucket into 'upcoming' (waiting room / scheduled)
+// and 'ended'. A details object that states neither a start nor a schedule
+// nor an end says nothing useful, so it stays 'unknown' (never guessed).
+export function classifyPhase(lsd) {
+  if (!lsd) return 'unknown';
+  if (lsd.actualEndTime) return 'ended';
+  if (lsd.actualStartTime) return 'live';
+  if (lsd.scheduledStartTime) return 'upcoming';
+  return 'unknown';
 }
 
-// Richer, single-fetch entry point — this is what poller.mjs calls each
-// heartbeat cycle instead of fetchYtCounts, so the zombie-watchdog liveness
-// gate and the topbar counts share one videos.list call rather than two.
-// `counts` is byte-identical to what fetchYtCounts would return for the same
-// response (see the ADD5 constraint in the plan doc — the topbar path must
-// not move). `liveness.state` is one of 'live' | 'not_live' | 'unknown',
+// Single-fetch entry point — poller.mjs calls this each heartbeat cycle, so
+// the zombie-watchdog liveness gate and the topbar counts share one
+// videos.list call. `counts` is null (never an empty object) when apiKey or
+// videoId is absent, the call fails, or the response has no usable numeric
+// field; the topbar path depends on that shape. `liveness.state` is one of 'live' | 'not_live' | 'unknown',
 // always populated (never a bare null the caller has to special-case), and
 // fails open: every ambiguous, absent, or failed shape reads 'unknown', not
 // 'not_live' — never a truthiness check on
@@ -123,18 +121,20 @@ export async function fetchYtCounts(videoId, apiKey, { fetchImpl = fetch, timeou
 // was produced, for the caller's own freshness check.
 export async function fetchYtVideoState(videoId, apiKey, { fetchImpl = fetch, timeoutMs = YT_COUNTS_TIMEOUT_MS } = {}) {
   const at = Date.now();
-  if (!apiKey || !videoId) return { counts: null, liveness: { state: 'unknown', at } };
+  if (!apiKey || !videoId) return { counts: null, liveness: { state: 'unknown', phase: 'unknown', at } };
   const { ok, status, item } = await requestVideosList(videoId, apiKey, { fetchImpl, timeoutMs });
-  if (ok === null) return { counts: null, liveness: { state: 'unknown', at } }; // network/timeout/malformed
+  if (ok === null) return { counts: null, liveness: { state: 'unknown', phase: 'unknown', at } }; // network/timeout/malformed
   if (!ok) {
     // HTTP 404 on a videoId we hold is the API's own positive statement the
     // resource is gone. Any other non-2xx (403 quota, 500, ...) says nothing
     // about the video itself and is also the shape transient API weirdness
     // produces — stays unknown, armed.
-    return { counts: null, liveness: { state: status === 404 ? 'not_live' : 'unknown', at } };
+    return { counts: null, liveness: { state: status === 404 ? 'not_live' : 'unknown', phase: status === 404 ? 'ended' : 'unknown', at } };
   }
-  if (!item) return { counts: null, liveness: { state: 'unknown', at } }; // HTTP 200, items empty
+  if (!item) return { counts: null, liveness: { state: 'unknown', phase: 'unknown', at } }; // HTTP 200, items empty
   const lsd = item.liveStreamingDetails;
-  const liveness = { state: lsd ? livenessFromPresentDetails(lsd) : 'unknown', at };
+  // `phase` is additive (multi-channel discovery); `state` is byte-identical
+  // to before so every existing consumer is untouched.
+  const liveness = { state: lsd ? livenessFromPresentDetails(lsd) : 'unknown', phase: classifyPhase(lsd), at };
   return { counts: countsFromItem(item), liveness };
 }

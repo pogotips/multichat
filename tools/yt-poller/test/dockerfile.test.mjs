@@ -50,12 +50,29 @@ describe('Dockerfile COPY vs poller.mjs import graph', () => {
 
   it('the checker actually catches a missing module (sanity: fails against a stale COPY line)', () => {
     // Deliberately outdated fixture (predates capture.mjs, round-3's
-    // rediscovery.mjs, and M1's watchdog.mjs) — every module poller.mjs has
+    // rediscovery.mjs, M1's watchdog.mjs, and redirect.mjs) — every module poller.mjs has
     // grown since this COPY line was current must show up as missing.
     const staleDockerfile = 'COPY poller.mjs normalize.mjs recovery.mjs retry-queue.mjs yt-counts.mjs ./';
     const required = collectLocalModules('poller.mjs');
     const copied = collectDockerfileCopiedModules(staleDockerfile);
     const missing = [...required].filter((m) => !copied.has(m));
-    expect(missing.sort()).toEqual(['capture.mjs', 'rediscovery.mjs', 'watchdog.mjs']);
+    expect(missing.sort()).toEqual(['capture.mjs', 'redirect.mjs', 'rediscovery.mjs', 'watchdog.mjs']);
+  });
+});
+
+// 2026-12-02 outage: YouTube's /live headers grew past Node's 16 KB default, discovery
+// failed with HPE_HEADER_OVERFLOW and the poller reported none_live during a live stream.
+describe('Node HTTP header limit', () => {
+  it('Dockerfile ENV and npm start both raise --max-http-header-size to at least 32768', () => {
+    const dockerfile = fs.readFileSync(path.join(POLLER_DIR, 'Dockerfile'), 'utf8');
+    const pkg = JSON.parse(fs.readFileSync(path.join(POLLER_DIR, 'package.json'), 'utf8'));
+    const envLine = dockerfile.split('\n').find((l) => /^\s*ENV\s+NODE_OPTIONS/.test(l));
+    expect(envLine).toBeDefined();
+    const envMatch = envLine.match(/--max-http-header-size=(\d+)/);
+    expect(envMatch).not.toBeNull();
+    expect(Number(envMatch[1])).toBeGreaterThanOrEqual(32768);
+    const startMatch = String(pkg.scripts.start).match(/--max-http-header-size=(\d+)/);
+    expect(startMatch).not.toBeNull();
+    expect(Number(startMatch[1])).toBeGreaterThanOrEqual(32768);
   });
 });

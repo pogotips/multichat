@@ -6,7 +6,10 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      YT_CHANNEL_ID: "UCxxxxxxxxxxxxxxxxxxxxxx"      # your channel id (starts UC...)
+      # your channel id (starts UC...). Several channels: a comma-separated list, e.g.
+      # "UCaaaaaaaaaaaaaaaaaaaaaa,UCbbbbbbbbbbbbbbbbbbbbbb" — the poller attaches to whichever is live
+      # (live beats waiting room beats unknown beats ended; list order breaks ties). A single id behaves as before.
+      YT_CHANNEL_ID: "UCxxxxxxxxxxxxxxxxxxxxxx"
       MULTICHAT_URL: "https://multichat.YOUR_DOMAIN" # base URL of the multichat Worker
       MULTICHAT_INGEST_SECRET: "replace-with-your-ingest-secret" # must match the Worker's secret
       YOUTUBE_API_KEY: "replace-with-youtube-api-key" # optional — omit to leave live-counts off

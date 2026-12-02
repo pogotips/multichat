@@ -2,6 +2,7 @@
 // patch in patches/) so new YT money formats — Jewels and whatever comes
 // after — get harvested as real fixtures instead of silently vanishing.
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 
 export const CAPTURE_DIR = '/app/capture';
@@ -10,9 +11,24 @@ export const CAPTURE_MAX_BYTES = 5 * 1024 * 1024;
 // Reuses the same dir/cap as CAPTURE_FILE — log-only reaction-burst data,
 // same exhaust-not-archive treatment (see multichat/CLAUDE.md).
 export const REACTIONS_CAPTURE_FILE = 'reactions.jsonl';
+// Raw redirect banners only (see redirect.mjs) — same dir/cap, exhaust-not-archive.
+export const REDIRECTS_CAPTURE_FILE = 'redirects.jsonl';
+
+// The type string comes from untrusted chat-derived payloads, so both the key
+// count and key length are capped: the map rides every heartbeat.
+export const UNKNOWN_RENDERER_KEYS_MAX = 50;
+export const UNKNOWN_RENDERER_KEY_MAX_LEN = 64;
+export const UNKNOWN_RENDERER_OVERFLOW_KEY = '_other';
 
 export function bumpCount(counts, type) {
-  counts[type] = (counts[type] || 0) + 1;
+  let key = (typeof type === 'string' ? type : String(type)).slice(0, UNKNOWN_RENDERER_KEY_MAX_LEN);
+  const own = (k) => Object.prototype.hasOwnProperty.call(counts, k);
+  if (!own(key) && Object.keys(counts).length >= UNKNOWN_RENDERER_KEYS_MAX) {
+    key = UNKNOWN_RENDERER_OVERFLOW_KEY;
+  }
+  // Own keys only: a type named like an Object.prototype member ('constructor',
+  // 'toString') must start from 0, not from the inherited function.
+  counts[key] = (own(key) ? counts[key] : 0) + 1;
   return counts;
 }
 
@@ -114,10 +130,32 @@ export function appendCapture(filePath, raw, maxBytes = CAPTURE_MAX_BYTES) {
     try {
       fs.renameSync(filePath, filePath + '.1');
     } catch (err) {
-      // reached only when the file exists and is full, so a rename failure is real: the capture file would otherwise grow past maxBytes silently
+      // reached only when the file exists and is full, so a rename failure is real: appending anyway would grow the file past maxBytes silently, so drop this line instead (capture is best-effort exhaust)
       console.error(JSON.stringify({ ev: 'capture_rotate_failed', code: err && err.code ? err.code : null }));
+      return;
     }
   }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.appendFileSync(filePath, line);
+}
+
+// Build id for the poller_boot / poller_heartbeat log lines: first 12 hex of a
+// sha256 over the *.mjs files directly in `dir` (sorted by name, filename +
+// contents each), so a log line says which code is actually running. Never
+// throws: any error reads as 'unknown'.
+export function computeBuildId(dir) {
+  try {
+    const h = crypto.createHash('sha256');
+    const names = fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.mjs'))
+      .map((e) => e.name)
+      .sort();
+    for (const name of names) {
+      h.update(name);
+      h.update(fs.readFileSync(path.join(dir, name)));
+    }
+    return h.digest('hex').slice(0, 12);
+  } catch {
+    return 'unknown';
+  }
 }

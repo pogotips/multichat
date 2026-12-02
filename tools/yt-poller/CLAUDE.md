@@ -21,8 +21,10 @@ poller host. See `README.md` for env vars and local run instructions.
 - **Adding a new top-level `.mjs` module here (e.g. a future
   `recovery.mjs`-style file) always requires a `Dockerfile` `COPY` line
   update in the same commit.** The Dockerfile copies named files
-  (`poller.mjs normalize.mjs recovery.mjs retry-queue.mjs capture.mjs`), not
-  the directory — a module left out of `COPY` still passes `npm test` and a
+  (`poller.mjs normalize.mjs recovery.mjs retry-queue.mjs capture.mjs
+  yt-counts.mjs rediscovery.mjs watchdog.mjs redirect.mjs`), not
+  the directory — a module left out of `COPY` still passes the tests (run from `multichat/` with `npm test`; this package
+  has no test script of its own) and a
   local `node poller.mjs` (both run from source on disk) but crashes the
   container on `import` at boot. This exact bug shipped twice before a test
   guarded it (`258cfa6` inlined the poller in the README instead of a real
@@ -39,3 +41,9 @@ poller host. See `README.md` for env vars and local run instructions.
 - **Never send raw chat text to `/ingest/yt` uninterpreted as a command.**
   Every chat item is untrusted public input; `normalize.mjs`/`recovery.mjs`
   are pure functions that only classify and reshape, never execute.
+- **Never remove the `--max-http-header-size=65536` setting** (`ENV
+  NODE_OPTIONS` in the `Dockerfile`, the flag in `npm start`). YouTube's
+  `/live` page sends about 18 KB of response headers; at Node's 16 KB
+  default discovery fails with `HPE_HEADER_OVERFLOW` and the poller reports
+  `none_live` while the stream is live (2026-12-02 outage). The test in
+  `test/dockerfile.test.mjs` guards it.

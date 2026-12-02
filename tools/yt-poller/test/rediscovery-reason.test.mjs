@@ -1,12 +1,11 @@
 // Every rediscovery probe that yields no videoId names its reason
 // (2026-10-12): probeCurrentLive resolves { videoId, reason, cleanupError,
 // detail? } and poller.mjs spreads the null reason into every yt_rediscovery
-// line that can carry a null probedVideoId. probeCurrentLiveId stays the
-// id-only back-compat wrapper.
+// line that can carry a null probedVideoId. 
 import { describe, it, expect } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { probeCurrentLive, probeCurrentLiveId, formatRediscoveryLog } from '../rediscovery.mjs';
+import { probeCurrentLive, formatRediscoveryLog } from '../rediscovery.mjs';
 
 describe('formatRediscoveryLog passes reason fields through, JSON-encoded', () => {
   it('reason / detail / cleanupError survive, CR/LF in detail are escaped', () => {
@@ -78,11 +77,11 @@ describe('probeCurrentLive: reasons', () => {
     expect(r2).not.toHaveProperty('detail');
   });
 
-  it('probeCurrentLiveId wrapper still resolves the bare id / null', async () => {
+  it('videoId is the bare id on success and null on error', async () => {
     const ok = fakeLiveChat({ onStart: (p) => { p.emit('start', 'abc123'); } });
     const bad = fakeLiveChat({ onStart: (p) => { p.emit('error', new Error('nope')); } });
-    await expect(probeCurrentLiveId(ok, 'ch')).resolves.toBe('abc123');
-    await expect(probeCurrentLiveId(bad, 'ch')).resolves.toBeNull();
+    expect((await probeCurrentLive(ok, 'ch')).videoId).toBe('abc123');
+    expect((await probeCurrentLive(bad, 'ch')).videoId).toBeNull();
   });
 });
 
@@ -92,7 +91,7 @@ describe('poller.mjs wiring (source text; poller.mjs is not import-safe)', () =>
 
   it('uses probeCurrentLive and spreads the reason into every null-capable log line', () => {
     expect(src).toMatch(/import \{[^}]*probeCurrentLive\b[^}]*\} from '\.\/rediscovery\.mjs'/);
-    expect(fn).toContain('const probe = await probeCurrentLive(LiveChat, YT_CHANNEL_ID);');
+    expect(fn).toContain('const probe = await probeCurrentLive(LiveChat, currentChannelId);');
     expect(fn).toContain('reason: probe.reason');
     expect(fn).toContain('cleanupError: probe.cleanupError');
     // the three lines that can carry probedVideoId: null all carry ...why

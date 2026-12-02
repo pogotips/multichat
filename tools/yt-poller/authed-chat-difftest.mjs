@@ -82,12 +82,18 @@ function runChild(args) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [POLL_WORKER, ...args], { stdio: 'inherit' });
     child.on('error', reject);
-    child.on('exit', (code) => resolve(code));
+    child.on('exit', (code, signal) => resolve({ code, signal }));
   });
 }
 
 async function main() {
-  const config = resolveDifftestConfig(process.env);
+  let config;
+  try {
+    config = resolveDifftestConfig(process.env);
+  } catch (err) {
+    console.error(`[authed-chat-difftest] ${err.message}`);
+    process.exit(1);
+  }
 
   if (!config.channelId) {
     console.error('Missing required env: YT_CHANNEL_ID');
@@ -101,6 +107,7 @@ async function main() {
 
   console.log(`[authed-chat-difftest] polling for ${config.pollSeconds}s, output dir: ${outDir}`);
 
+  const sides = ['anon'];
   const jobs = [
     runChild(['--mode=anon', `--channel-id=${config.channelId}`, `--out=${anonOut}`, `--duration-sec=${config.pollSeconds}`]),
   ];
@@ -110,6 +117,7 @@ async function main() {
       console.error(`[authed-chat-difftest] YT_COOKIE_FILE is set but does not exist: ${config.authed.cookieFile} — authed side skipped`);
     } else {
       console.log('[authed-chat-difftest] authed side enabled (cookie file found)');
+      sides.push('authed');
       jobs.push(
         runChild([
           '--mode=authed',
@@ -124,7 +132,16 @@ async function main() {
     console.log(`[authed-chat-difftest] ${config.authed.reason}`);
   }
 
-  await Promise.all(jobs);
+  const results = await Promise.all(jobs);
+  // A child that exited non-zero (or died by signal) must not read as "0 messages".
+  let failed = false;
+  results.forEach(({ code, signal }, i) => {
+    if (code !== 0) {
+      failed = true;
+      console.error(`[authed-chat-difftest] ERROR: ${sides[i]} side failed (${signal ? `signal ${signal}` : `exit code ${code}`}); its output is incomplete`);
+    }
+  });
+  if (failed) process.exit(1);
 
   const anonItems = readJsonlSafe(anonOut);
   console.log(`[authed-chat-difftest] anon: ${anonItems.length} messages -> ${anonOut}`);

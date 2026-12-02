@@ -1,0 +1,95 @@
+{
+  "addBannerToLiveChatCommand": {
+    "bannerRenderer": {
+      "liveChatBannerRenderer": {
+        "contents": {
+          "liveChatBannerRedirectRenderer": {
+            "bannerMessage": {
+              "runs": [
+                {
+                  "text": "Don't miss out! People are going to watch something from ",
+                  "fontFace": "FONT_FACE_ROBOTO_REGULAR"
+                },
+                {
+                  "text": "@ExampleHandle",
+                  "bold": true,
+                  "fontFace": "FONT_FACE_ROBOTO_REGULAR"
+                }
+              ]
+            },
+            "authorPhoto": {
+              "thumbnails": [
+                {
+                  "url": "https://example.com/photo-s32.jpg",
+                  "width": 32,
+                  "height": 32
+                },
+                {
+                  "url": "https://example.com/photo-s64.jpg",
+                  "width": 64,
+                  "height": 64
+                }
+              ]
+            },
+            "inlineActionButton": {
+              "buttonRenderer": {
+                "style": "STYLE_DEFAULT",
+                "size": "SIZE_DEFAULT",
+                "isDisabled": false,
+                "text": {
+                  "runs": [
+                    {
+                      "text": "Go now"
+                    }
+                  ]
+                },
+                "command": {
+                  "commandMetadata": {
+                    "webCommandMetadata": {
+                      "url": "/watch?v=exampleOtherVid",
+                      "webPageType": "WEB_PAGE_TYPE_WATCH",
+                      "rootVe": 3832
+                    }
+                  },
+                  "watchEndpoint": {
+                    "videoId": "exampleOtherVid"
+                  }
+                }
+              }
+            },
+            "contextMenuButton": {
+              "buttonRenderer": {
+                "icon": {
+                  "iconType": "MORE_VERT"
+                },
+                "accessibility": {
+                  "label": "Chat actions"
+                },
+                "accessibilityData": {
+                  "accessibilityData": {
+                    "label": "Chat actions"
+                  }
+                },
+                "command": {
+                  "commandMetadata": {
+                    "webCommandMetadata": {
+                      "ignoreNavigation": true
+                    }
+                  },
+                  "liveChatItemContextMenuEndpoint": {
+                    "params": "ZXhhbXBsZS1jb250ZXh0LW1lbnUtcGFyYW1z"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "actionId": "ChwKGkV4YW1wbGVPdXRnb2luZ0FjdGlvbklk",
+        "targetId": "live-chat-banner",
+        "isStackable": true,
+        "bannerType": "LIVE_CHAT_BANNER_TYPE_CROSS_CHANNEL_REDIRECT"
+      }
+    }
+  },
+  "_provenance": "real shape, scrubbed (captured YouTube payload; channel name, video id, photo URLs, context-menu params and actionId replaced with example values). Strip this key before feeding the parser."
+}

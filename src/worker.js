@@ -14,17 +14,20 @@ import {
   OVERLAY_PARAM_SPEC, OVERLAY_FONT_STACKS, validateOverlayConfig,
   sanitizeSpokenBody, markMatchesQueueItem, stripControlChars, stripUrls,
   collapseRepeatedChars, detectReplayGap, userKeyOf, createMessageStore,
+  NICK_MAX_LEN, NICK_MAX_ENTRIES, NICK_STORAGE_KEY, isNickKey, cleanNick, relabelRow,
+  NICK_NAMES_STORAGE_KEY, atHandle, mentionNicks,
   FEED_CURSOR_KEY, FEED_CURSOR_MAX_AGE_MS, FEED_CURSOR_WRITE_MIN_MS, RING_REPLAY_EVENT_ID, readFeedCursor, createFeedCursor,
   parseAmountNumber, splitAmountCurrency, summarizeGold, sheetStats, copyHandle, writeClipboard,
   stripEmoteRanges,
-  TTS_MODES, TTS_MODE_KEY, TTS_BOT_NAMES, TTS_CHAT_MAX_AGE_MS, TTS_QUEUE_CAP, CLIENT_ERROR_SEND_MAX, TTS_CHAT_TEXT_MAX, TTS_MODE_ICONS, TTS_MUTE_KEY, TTS_MUTE_ICONS,
+  WATCHDOG_MS, IDLE_DISCONNECT_MS, SUPERSEDED_ALARM_INTERVALS,
+  TTS_MODES, TTS_MODE_KEY, TTS_BOT_NAMES, TTS_CHAT_MAX_AGE_MS, TTS_QUEUE_CAP, TTS_STALL_BASE_MS, TTS_STALL_PER_CHAR_MS, TTS_STALL_MAX_MS, ttsStallMs, CLIENT_ERROR_SEND_MAX, TTS_CHAT_TEXT_MAX, TTS_MODE_ICONS, TTS_MUTE_KEY, TTS_MUTE_ICONS,
   nextTtsMode, isTtsBotName, chatSpeakSkipReason, formatChatUtterance, readoutUtterance, enqueueSpeechItem, parseTtsCommand, applyTtsCommand,
   shouldForceYtReconnect, YT_CHIP_RED_MS, YT_FORCE_RED_MS, YT_FORCE_FRAME_FRESH_MS, YT_FORCE_CAP_MS,
   TRANSLATE_TEXT_MAX, estimateTokens, neuronsFor, NEURON_RATES, normalizeForCompare, extractModelText, translateLabel, translateRequestText, translateRetryable,
 } from './lib.js';
 import { ICON_180_B64, ICON_192_B64, ICON_512_B64, FAVICON_32_B64 } from './assets.js';
 
-const RELEASE_VERSION = '2026.10.21.1'; // CalVer, human-facing
+const RELEASE_VERSION = '2026.11.30.4'; // CalVer, human-facing
 
 // ── OBS overlay: server TTS (Workers AI) ────────────────────────────────────
 // Model + speaker as single-source constants (per Jon's ask) — verified live
@@ -65,8 +68,6 @@ const TRANSLATE_PRECHARGE_RATES = {
 const ENC = new TextEncoder(); // module-level memo — avoid a throwaway TextEncoder per call on hot paths
 
 const RING_SIZE = 200;
-export const WATCHDOG_MS = 60_000;        // recheck socket health while clients attached
-export const IDLE_DISCONNECT_MS = 120_000; // drop IRC ~2 min after last client leaves
 const HEARTBEAT_MS = 25_000;        // SSE ping event, keeps proxies/iOS from closing idle conns
 const MAX_BACKOFF_MS = 30_000;
 const IRC_SILENCE_MS = 6 * 60_000;  // force-reconnect if the Twitch socket goes quiet this long
@@ -87,7 +88,8 @@ const TW_FOLLOWERS_STALE_MS = 2 * TW_FOLLOWERS_POLL_MS;
 const TW_USER_REFRESH_TOKEN_KEY = 'twUserRefreshToken'; // ctx.storage key — see getTwitchUserToken
 const RECOVER_TIMEOUT_MS = 3000;         // recent-messages fetch: hard cap, must never delay reconnect
 const RECOVER_MAX_AGE_MS = 10 * 60_000;  // gap-recovery window cap
-const TWITCH_API_TIMEOUT_MS = 10_000;    // app-token + Helix streams-discovery fetches: hard cap, never block chat — matches the poller's sendOnce convention (poller.mjs)
+const TWITCH_API_TIMEOUT_MS = 10_000;    // Twitch API fetches (app-token, streams discovery, user-token refresh, follower poll, EventSub scope check/list/create/delete): hard cap, never block chat (matches the poller's sendOnce convention, poller.mjs)
+const TW_USER_REFRESH_TIMEOUT_MS = 30_000; // user-token refresh only, see refreshTwitchUserToken
 const CAPTURE_FLUSH_LINES = 50;   // mid-session burst trigger — fire-and-forget
 const CAPTURE_MAX_BUFFER = 500;   // hard cap: a stuck/failing R2 can never OOM the DO
 const INGEST_MAX_BYTES = 16 * 1024; // generous for one chat event; rejects runaway/compromised poller bodies
@@ -96,7 +98,6 @@ const CLIENT_ERROR_FIELD_MAX = 500; // per-field clamp — one oversized field c
 const IRC_LINE_ERROR_WINDOW_MS = 60_000; // irc_line_error log cap window — a poisoned frame stream can't flood the log
 const IRC_LINE_ERROR_MAX_PER_WINDOW = 20; // per window; the overflow is counted and summarised, not logged
 const REAP_STRIKE_LIMIT = 3;      // consecutive negative-desiredSize heartbeats before evicting a dead SSE reader
-export const SUPERSEDED_ALARM_INTERVALS = 3; // no alarm for this many WATCHDOG_MS intervals while clients are attached (two consecutive heartbeat ticks) = this instance was moved/superseded — see checkSuperseded
 const MAX_SSE_AGE_MS = 6 * 60 * 60_000; // force-close SSE streams older than this; client auto-reconnects (no gap)
 
 // The yt-poller's retry queue dispatches up to SEND_CONCURRENCY (4) POSTs at
@@ -128,21 +129,17 @@ const EVENTSUB_SCOPE_BY_TYPE = {
   'channel.hype_train.end': 'channel:read:hype_train',
   'channel.ad_break.begin': 'channel:read:ads',
   'channel.bits.use': 'bits:read',
-  // Same scope as the custom-reward-redemption sub above — Twitch's
-  // Authorization section for this type accepts channel:read:redemptions OR
-  // channel:manage:redemptions, and the broadcaster already granted the
-  // former in the original 5-scope EventSub consent. No new scope, no new
-  // re-consent required for this sub specifically (see docs/ARCHITECTURE.md
-  // §3a) — it's still held for the coordinated consent-day deploy as a
-  // matter of process discipline, not because the scope is missing.
-  'channel.channel_points_automatic_reward_redemption.add': 'channel:read:redemptions',
 };
 const REQUIRED_EVENTSUB_SCOPES = [...new Set(Object.values(EVENTSUB_SCOPE_BY_TYPE))];
 const REWARD_TITLE_MAX = 64;   // ellipsize cap — viewer-controlled text never enters the ring uncapped
 const USER_INPUT_MAX = 200;    // same, for the redemption's free-text user_input
+const YT_REDIRECT_RECENT_MAX = 20; // bounded recent-bannerId set (poller reconnect/restart repeats)
 const MODE_CHANGE_TEXT_MAX = 200; // same, for the YT liveChatModeChangeMessageRenderer text
 
 // ── Worker entry ─────────────────────────────────────────────────────────
+
+const hub = (env) => env.HUB.getByName('main');
+const HTML_HEADERS = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' };
 
 const ROUTES = [
   ['GET', /^\/$/, handleIndex],
@@ -155,6 +152,7 @@ const ROUTES = [
   ['POST', /^\/overlay\/admin$/, handleOverlayAdmin],
   ['POST', /^\/tts$/, handleTts],
   ['POST', /^\/translate$/, handleTranslate],
+  ['POST', /^\/nick$/, handleNick],
   ['GET', /^\/api\/version$/, handleVersion],
   ['GET', /^\/manifest\.webmanifest$/, handleManifest],
   ['GET', /^\/icon-180\.png$/, () => handleIcon(ICON_180_BYTES ??= iconBytes(ICON_180_B64))],
@@ -168,11 +166,33 @@ const ROUTES = [
   ['GET', /^\/favicon\.ico$/, handleFavicon],
 ];
 
+// Per-IP rate limit on the unauthenticated page and metadata routes only.
+// Deliberately not on /events (reconnect storms on bad cellular), not on
+// /eventsub/callback (Twitch deliveries), not on /ingest/yt (the poller), and
+// not on the long-cached icons. Fails open: no RATE_LIMITER binding (it is
+// optional, see wrangler.jsonc.example) or a binding error lets the request
+// through. The limit itself lives in wrangler.jsonc. Added 2026-11-28.
+const RATE_LIMITED_HANDLERS = new Set([handleIndex, handleOverlay, handleVersion, handleManifest]);
+
+async function overRateLimit(req, env, url) {
+  if (!env.RATE_LIMITER) return false;
+  try {
+    const { success } = await env.RATE_LIMITER.limit({ key: req.headers.get('CF-Connecting-IP') || 'unknown' });
+    if (!success) console.log(JSON.stringify({ ev: 'rate_limited', path: url.pathname }));
+    return !success;
+  } catch {
+    return false;
+  }
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     for (const [method, pattern, handler] of ROUTES) {
       if (req.method === method && pattern.test(url.pathname)) {
+        if (RATE_LIMITED_HANDLERS.has(handler) && await overRateLimit(req, env, url)) {
+          return new Response('rate limited', { status: 429, headers: { 'retry-after': '60', 'cache-control': 'no-store' } });
+        }
         return handler(req, env, ctx, url);
       }
     }
@@ -208,7 +228,7 @@ function handleIndex(req, env) {
     indexMemoKey = key;
   }
   return new Response(indexMemoHtml, {
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    headers: HTML_HEADERS,
   });
 }
 
@@ -219,13 +239,15 @@ function handleIndex(req, env) {
 // given to them (see requireEventsToken / requireOverlayToken below).
 function handleOverlay(req, env, ctx, url) {
   const { config, rejections } = validateOverlayConfig(url.searchParams);
+  if (!url.searchParams.has('name')) config.name = config.text; // name colour follows text unless the URL sets it, so scenes built before name was wired up keep their look
   for (const r of rejections) {
-    console.log(JSON.stringify({ ev: 'overlay_param_reject', key: r.key, raw: r.raw }));
+    // Unauthenticated route: the raw value is attacker-sized, so cap what reaches the log.
+    console.log(JSON.stringify({ ev: 'overlay_param_reject', key: r.key, raw: String(r.raw).slice(0, 64) }));
   }
   const token = url.searchParams.get('t');
   const myName = (env.MULTICHAT_MY_NAME || '').toLowerCase();
   return new Response(overlayHtml(config, myName, token, parseExtraCurses(env.MULTICHAT_TTS_EXTRA_CURSES), loadSayAs(env)), {
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    headers: HTML_HEADERS,
   });
 }
 
@@ -237,15 +259,17 @@ function handleOverlayConfig(req, env, ctx, url) {
   if (denied) return denied;
   const token = url.searchParams.get('t');
   return new Response(overlayConfigHtml(token), {
-    headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    headers: HTML_HEADERS,
   });
 }
 
-function handleVersion() {
+function handleVersion(req, env) {
   // no-store: the pull-to-refresh reload gate compares this against the
   // client's embedded BUILD_VERSION — a heuristically cached response would
   // skew that comparison by one pull after a deploy.
-  return Response.json({ releaseVersion: RELEASE_VERSION }, { headers: { 'cache-control': 'no-store' } });
+  // commit is the short sha scripts/deploy.sh bakes in as COMMIT_SHA and then
+  // reads back to verify the deploy; absent on a plain `wrangler deploy`.
+  return Response.json({ releaseVersion: RELEASE_VERSION, commit: env.COMMIT_SHA }, { headers: { 'cache-control': 'no-store' } });
 }
 
 const MANIFEST_JSON = JSON.stringify({
@@ -301,7 +325,7 @@ function handleFavicon() {
 async function handleEvents(req, env, ctx, url) {
   const denied = requireEventsToken(url, env);
   if (denied) return denied;
-  const stub = env.HUB.getByName('main');
+  const stub = hub(env);
   // Threaded through so the DO can derive its own public EventSub callback
   // URL (`${origin}/eventsub/callback`) without a new wrangler.jsonc var —
   // see ensureEventSubSubscriptions. Skipped entirely on non-https origins
@@ -331,7 +355,7 @@ async function handleIngestYt(req, env, ctx, url) {
   }
   const bodyText = await readBodyCapped(req, INGEST_MAX_BYTES);
   if (bodyText === null) return new Response('payload too large', { status: 413 });
-  const stub = env.HUB.getByName('main');
+  const stub = hub(env);
   const headers = { 'content-type': 'application/json', 'x-multichat-caller': isPoller ? 'poller' : 'raidq' };
   // Forwarded verbatim for the ingest-tail correlation — the poller's own clock is the join key
   // between its RTT measurement and the DO's in-handler ingest_timing log.
@@ -464,7 +488,7 @@ async function handleTranslate(req, env, ctx, url) {
     return badRequest('missing_text', 'missing text', 400);
   }
   const summary = (fields) => console.log(JSON.stringify({ ev: 'translate', ms: Date.now() - t0, inTok: 0, outTok: 0, neuronsEst: 0, ...fields }));
-  const text = stripUrls(stripControlChars(body.text)).trim().slice(0, TRANSLATE_TEXT_MAX);
+  const text = dropSplitSurrogate(stripUrls(stripControlChars(body.text)).trim().slice(0, TRANSLATE_TEXT_MAX));
   if (text === '') {
     summary({ ok: false, reason: 'empty' });
     return Response.json({ ok: false, reason: 'empty' });
@@ -477,7 +501,7 @@ async function handleTranslate(req, env, ctx, url) {
     summary({ ok: false, reason: 'no_ai_binding' });
     return Response.json({ ok: false, reason: 'failed' });
   }
-  const stub = env.HUB.getByName('main');
+  const stub = hub(env);
   const jsonInit = (payload) => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
   const settle = (actual) => {
     const p = stub.fetch('https://do/translate-settle', jsonInit({ est, actual })).catch((err) => {
@@ -570,7 +594,7 @@ async function handleTts(req, env, ctx, url) {
   // duplicate of the client's readability pipeline.
   let text = stripControlChars(rawText);
   text = stripUrls(text);
-  text = text.trim().slice(0, TTS_TEXT_MAX);
+  text = dropSplitSurrogate(text.trim().slice(0, TTS_TEXT_MAX));
   if (!text) {
     console.log(JSON.stringify({ ev: 'tts_empty_text' }));
     return new Response(null, { status: 204 });
@@ -580,7 +604,7 @@ async function handleTts(req, env, ctx, url) {
     console.log(JSON.stringify({ ev: 'tts_no_ai_binding' }));
     return new Response(null, { status: 204 });
   }
-  const stub = env.HUB.getByName('main');
+  const stub = hub(env);
   let verdict;
   try {
     const allowRes = await stub.fetch('https://do/tts-allow', {
@@ -606,26 +630,45 @@ async function handleTts(req, env, ctx, url) {
   }
 }
 
+const NICK_MAX_BYTES = 512;
+const NICK_PRESS_MS = 500; // long-press hold before the name sheet opens on the nickname field
+// POST /nick -- set or clear a chatter's nickname from the PWA name sheet.
+// View secret only, like /translate: the phone is the one surface that edits
+// nicknames, and the overlay secret (an OBS scene URL) must not be able to.
+// Validation and storage live in the DO (handleNickSet).
+async function handleNick(req, env, ctx, url) {
+  const denied = requireViewToken(url, env);
+  if (denied) {
+    console.log(JSON.stringify({ ev: 'nick_denied' }));
+    return denied;
+  }
+  const bodyText = await readBodyCapped(req, NICK_MAX_BYTES);
+  if (bodyText === null) return new Response('payload too large', { status: 413 });
+  const stub = hub(env);
+  return stub.fetch('https://do/nick-set', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: bodyText,
+  });
+}
+
 // Admin path for the TTS kill-switch — gated on requireOverlayToken /
 // MULTICHAT_OVERLAY_SECRET, restored 2026-08-27 after a brief unauthenticated
 // window (Jon's call to walk it back: the separate MULTICHAT_ADMIN_SECRET
 // stays retired — one secret, not a fourth — but the route itself needs a
 // gate). Same secret /tts and /overlay/config already check; not a new
 // value, just reused here too. Only op supported is tts_kill.
+const OVERLAY_ADMIN_MAX_BYTES = 512;
 async function handleOverlayAdmin(req, env, ctx, url) {
   const denied = requireOverlayToken(url, env);
   if (denied) return denied;
-  let body;
-  try {
-    body = await req.json();
-  } catch {
-    return new Response('bad json', { status: 400 });
-  }
-  const stub = env.HUB.getByName('main');
+  const bodyText = await readBodyCapped(req, OVERLAY_ADMIN_MAX_BYTES);
+  if (bodyText === null) return new Response('payload too large', { status: 413 });
+  const stub = hub(env);
   return stub.fetch('https://do/tts-admin', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    body: bodyText,
   });
 }
 
@@ -694,12 +737,12 @@ export async function handleEventSubCallback(req, env, ctx) {
     // the daily cadence a previously-healthy esAllHealthy state earned — see
     // ChatHub.handleEventSubRevoked. No body needed; the subsequent
     // ensureEventSubSubscriptions pass rediscovers the dead sub itself.
-    const stub = env.HUB.getByName('main');
+    const stub = hub(env);
     ctx.waitUntil(stub.fetch('https://do/eventsub-revoked', { method: 'POST' }));
     return new Response(null, { status: 204 });
   }
   if (messageType === 'notification') {
-    const stub = env.HUB.getByName('main');
+    const stub = hub(env);
     // x-es-id and x-es-ts are forwarded because neither is recoverable from
     // the body itself (both are HMAC-covered inputs to verifySignature above,
     // same as a redemption's userInput isn't recoverable from anywhere else)
@@ -716,17 +759,41 @@ export async function handleEventSubCallback(req, env, ctx) {
   return new Response(null, { status: 204 }); // unknown message type — ack, ignore
 }
 
+// A code-unit cap can land between the two halves of an emoji; the model
+// should never be handed the orphaned first half.
+function dropSplitSurrogate(s) {
+  return s.replace(/[\uD800-\uDBFF]$/, '');
+}
+
 // Returns the body text, or null when Content-Length or the actual byte length exceeds maxBytes.
+// Read chunk by chunk: a chunked body carries no Content-Length, and
+// /eventsub/callback reads its body before any auth, so the cap has to stop
+// the read rather than measure a body that was already buffered whole.
 async function readBodyCapped(req, maxBytes) {
   const declared = Number(req.headers.get('Content-Length'));
   if (Number.isFinite(declared) && declared > maxBytes) return null;
-  const text = await req.text();
-  if (ENC.encode(text).length > maxBytes) return null;
-  return text;
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > maxBytes) {
+      reader.cancel().catch(() => {}); // best effort; the 413 must not wait on or fail with it
+      return null;
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
 }
 
+// An empty string never matches: a secret set to '' must not be satisfied by
+// a missing-but-empty `?t=` or header.
 export function safeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
   const bufA = ENC.encode(a);
   const bufB = ENC.encode(b);
   if (bufA.length !== bufB.length) return false;
@@ -809,11 +876,13 @@ export class ChatHub {
     this.twViewerPollTimer = null; // Helix "Get Streams" poll, only while SSE clients attached
     this.twToken = null;           // cached Twitch app access token (client-credentials)
     this.twTokenExp = 0;           // ms epoch; refresh a bit before this
+    this._twAppTokenInflight = null;   // shared in-flight app-token request, see getTwitchAppToken
     this.twViewers = null;         // last known Twitch viewer count (null = never seen / offline)
     this.twViewersAt = 0;          // ms epoch of that last successful poll
     this.twFollowerPollTimer = null; // Helix "Get Channel Followers" poll, same lifecycle as viewer poll
     this.twUserToken = null;         // cached Twitch user access token (moderator:read:followers)
     this.twUserTokenExp = 0;         // ms epoch; refresh a bit before this
+    this._twUserTokenInflight = null;  // shared in-flight user-token refresh, see getTwitchUserToken
     this.twFollowers = null;         // last known follower total
     this.twFollowersAt = 0;          // ms epoch of that last successful poll
     this._twViewersLastError = null;   // last logged pollTwitchViewers error message (null = currently healthy)
@@ -828,9 +897,10 @@ export class ChatHub {
     this.lastTwTmiSentTs = 0;         // dedupe cutoff for gap recovery (Twitch's own tmi-sent-ts, not our ts)
     this.recentTwitchIds = new Set(); // secondary dedupe guard, bounded to RING_SIZE, insertion order = FIFO
     this.recentYtIds = new Set();     // dedupe guard for yt-poller reconnect recovery, bounded to RING_SIZE
+    this.recentRedirectIds = new Set(); // bannerIds of YT redirect rows already pushed, bounded to YT_REDIRECT_RECENT_MAX
     this.pendingYtDeletes = new Map();     // ytId -> ts, mod deletes that raced ahead of their target message
     this.pendingAuthorDeletes = new Map(); // authorId -> ts, same race for author_delete
-    this.pendingGigantifies = [];          // [{login, emoteName, emoteId, ts, points}], EventSub-first gigantifies (bits or points-funded, see the `points` flag) awaiting their PRIVMSG — see handleGigantifyDedupe/consumePendingGigantify, GIGANTIFY_SUPPRESS_WINDOW_MS
+    this.pendingGigantifies = [];          // [{login, emoteName, emoteId, ts}], EventSub-first bits gigantifies awaiting their PRIVMSG — see handleGigantifyDedupe/consumePendingGigantify, GIGANTIFY_SUPPRESS_WINDOW_MS
     this.roomStateInit = false;       // true once the post-(re)connect full ROOMSTATE burst has been swallowed
     this.captureBuf = [];             // unclassified IRC lines pending flush to R2 — exhaust, not archive
     this.connId = null;               // current Twitch socket's per-connection log id
@@ -845,13 +915,21 @@ export class ChatHub {
     this.esAllHealthy = false;          // true iff every desired sub was already enabled+correct-version at the last ensure — gates hourly vs daily recheck
     this.esModerateHealthy = false;     // true iff channel.moderate is enabled+correct-version — decides row ownership (see applyClearchat/applyClearmsg); persisted (ctx.storage key 'esModerateHealthy') so a DO cold start doesn't forget a healthy sub and double-render. Hydrated below, blocking fetch() until it resolves.
     this.ttsKilled = undefined;         // memo of the TTS kill switch (undefined = not yet read); the only writer is handleTtsAdmin on this same instance
+    this.nicks = Object.create(null);   // userKeyOf key -> nickname; persisted under NICK_STORAGE_KEY, the only writer is handleNickSet
+    this.nickNames = Object.create(null); // userKeyOf key -> atHandle form of the name that chatter is @mentioned by; persisted under NICK_NAMES_STORAGE_KEY, only for keys in this.nicks
+    this.nickNamesDirty = false;        // true while nickNames holds a name the last storage write failed to save; see saveNickNames
+    this.atIndex = new Map();           // '<platform>:<handle>' -> nickname, derived from the two maps above by rebuildAtIndex
     this._esModerateStored = undefined; // last value known to be in storage (undefined = none) — lets reconcile skip the put when it already matches
     this.ctx.blockConcurrencyWhile(async () => {
-      const stored = await this.ctx.storage.get('esModerateHealthy');
+      const got = await this.ctx.storage.get(['esModerateHealthy', TTS_KILL_STORAGE_KEY, NICK_STORAGE_KEY, NICK_NAMES_STORAGE_KEY]);
+      const stored = got.get('esModerateHealthy');
       this.esModerateHealthy = stored ?? false; // default false only when no reconcile has ever persisted a value (first boot / pre-feature DOs)
       this._esModerateStored = stored;
-      const killed = await this.ctx.storage.get(TTS_KILL_STORAGE_KEY);
+      const killed = got.get(TTS_KILL_STORAGE_KEY);
       if (this.ttsKilled === undefined) this.ttsKilled = Boolean(killed);
+      Object.assign(this.nicks, got.get(NICK_STORAGE_KEY) || {});
+      Object.assign(this.nickNames, got.get(NICK_NAMES_STORAGE_KEY) || {});
+      this.rebuildAtIndex();
     });
     // Ingest-tail delay accumulators — running
     // totals since this DO instance started, read by the alarm()-cadence
@@ -880,6 +958,7 @@ export class ChatHub {
     if (url.pathname === '/eventsub-revoked' && req.method === 'POST') return this.handleEventSubRevoked();
     if (url.pathname === '/tts-allow' && req.method === 'POST') return this.handleTtsAllow(req);
     if (url.pathname === '/tts-admin' && req.method === 'POST') return this.handleTtsAdmin(req);
+    if (url.pathname === '/nick-set' && req.method === 'POST') return this.handleNickSet(req);
     if (url.pathname === '/translate-allow' && req.method === 'POST') return this.handleTranslateAllow(req);
     if (url.pathname === '/translate-settle' && req.method === 'POST') return this.handleTranslateSettle(req);
     return new Response('Not found', { status: 404 });
@@ -969,7 +1048,17 @@ export class ChatHub {
       snapshotOpenSpans(seenSpans);
       if (body && body.type === 'heartbeat') return this.handleYtHeartbeat(req, body);
       if (body && body.type === 'yt_reactions') return this.handleYtReactions(req, body);
+      if (body && body.type === 'yt_redirect') return this.handleYtRedirect(req, body);
       if (body && body.type === 'mod') return this.handleYtMod(req, body);
+      // Caller-scoped like the three control branches above. The renewal
+      // cron's lane is a renewal row ({user, text, kind:'member_renewed',
+      // amount, isMember}) or a plain row. An allowlist, so mod/verified
+      // badges, every other paid kind, ytId (the dedupe key) and any field
+      // normalizeYt learns later stay the poller's alone to assert.
+      if (body && typeof body === 'object' && req.headers.get('x-multichat-caller') !== 'poller') {
+        const { user, text, isMember, kind, amount } = body;
+        body = { user, text, isMember, ...(kind === 'member_renewed' && { kind, amount }) };
+      }
       return this.handleYtChat(body);
     } finally {
       this.logIngestTiming(reqId, startedAt, seenSpans);
@@ -1012,7 +1101,8 @@ export class ChatHub {
     // heartbeat with neither field can't quietly reset the staleness clock.
     let gotCounts = false;
     let changed = false;
-    if (Number.isFinite(body.viewers)) {
+    // Counts are whole and non-negative; anything else is "no update", never a chip value.
+    if (Number.isSafeInteger(body.viewers) && body.viewers >= 0) {
       if (body.viewers !== this.ytViewers) {
         changed = true;
         console.log(JSON.stringify({ ev: 'counts_update', metric: 'ytViewers', outcome: 'ok', value: body.viewers }));
@@ -1020,7 +1110,7 @@ export class ChatHub {
       this.ytViewers = body.viewers;
       gotCounts = true;
     }
-    if (Number.isFinite(body.likes)) {
+    if (Number.isSafeInteger(body.likes) && body.likes >= 0) {
       if (body.likes !== this.ytLikes) {
         changed = true;
         console.log(JSON.stringify({ ev: 'counts_update', metric: 'ytLikes', outcome: 'ok', value: body.likes }));
@@ -1060,6 +1150,30 @@ export class ChatHub {
     this.ytReactions = reactions;
     this.ytReactionsAt = Date.now();
     this.broadcastEvent('status', this.buildStatusPayload());
+    return new Response('ok', { status: 200 });
+  }
+
+  // /ingest/yt branch: YouTube live redirect (type 'yt_redirect') — another
+  // channel sending its viewers here, or this channel sending its own away —
+  // detected poller-side from the innertube banner action
+  // (tools/yt-poller/redirect.mjs). Caller-scoped like yt_reactions/mod: the
+  // raidq cron's secret must never gain the capability to post raid-styled,
+  // buzzing rows. sanitizeYtRedirect is the trust boundary — name is
+  // attacker-influenced banner text.
+  handleYtRedirect(req, body) {
+    if (req.headers.get('x-multichat-caller') !== 'poller') {
+      return new Response('forbidden', { status: 403 });
+    }
+    const redirect = sanitizeYtRedirect(body);
+    if (!redirect) return new Response('bad redirect shape', { status: 400 });
+    // has()-then-add on the same synchronous tick, same reasoning as
+    // handleEventSub's dedupe: no await between the check and the insert.
+    if (this.recentRedirectIds.has(redirect.bannerId)) {
+      console.log(JSON.stringify({ ev: 'yt_redirect_dropped', reason: 'repeat_banner_id', dir: redirect.dir }));
+      return new Response('ok', { status: 200 });
+    }
+    addToBoundedSet(this.recentRedirectIds, redirect.bannerId, YT_REDIRECT_RECENT_MAX);
+    this.applyYtRedirect(redirect);
     return new Response('ok', { status: 200 });
   }
 
@@ -1199,15 +1313,6 @@ export class ChatHub {
       // pickGigantifyCandidate treats as "no timestamp, pick newest".
       const eventTs = Date.parse(req.headers.get('x-es-ts') || '');
       this.handleGigantifyDedupe(event, eventTs);
-    }
-    // Points-funded sibling — same dedupe machinery, opposite outcome (see
-    // markPointsGigantify): the matched PRIVMSG IS the row, never a second
-    // one (mapEventToRow always returns null for this subType), so it's
-    // upgraded in place rather than superseded.
-    if (subType === 'channel.channel_points_automatic_reward_redemption.add' &&
-        event.reward && event.reward.type === 'gigantify_an_emote') {
-      const eventTs = Date.parse(req.headers.get('x-es-ts') || '');
-      this.handleGigantifyDedupe(event, eventTs, { points: true });
     }
     const row = mapEventToRow(subType, event);
     if (row) this.pushMessage('tw', row);
@@ -1416,6 +1521,99 @@ export class ChatHub {
     return Response.json({ ok: true, killed: on });
   }
 
+  // Set ({key, nick}) or clear (nick '' after cleanup) one nickname. The ring
+  // is updated in place so a replay carries the current name, and a transient
+  // live-only 'nick' event relabels rows clients already rendered (same
+  // shape as the mod-action 'mark' event).
+  async handleNickSet(req) {
+    let body;
+    try {
+      body = await req.json();
+    } catch {
+      return Response.json({ ok: false, reason: 'bad_request' }, { status: 400 });
+    }
+    const key = body && body.key;
+    const nick = cleanNick(body && body.nick);
+    if (!isNickKey(key) || nick === null) {
+      return Response.json({ ok: false, reason: 'bad_request' }, { status: 400 });
+    }
+    if (nick && !(key in this.nicks) && Object.keys(this.nicks).length >= NICK_MAX_ENTRIES) {
+      console.log(JSON.stringify({ ev: 'nick_full', limit: NICK_MAX_ENTRIES }));
+      return Response.json({ ok: false, reason: 'full' }, { status: 409 });
+    }
+    const nicksBefore = { ...this.nicks };
+    const nickNamesBefore = { ...this.nickNames };
+    if (nick) {
+      this.nicks[key] = nick;
+      const seen = this.ring.findLast((e) => userKeyOf(e) === key);
+      if (seen) this.learnAtName(key, seen.user);
+    } else {
+      delete this.nicks[key];
+      delete this.nickNames[key];
+    }
+    try {
+      // One put for both keys: a multi-key put is atomic, so storage never
+      // holds a nickname without its mention name or the reverse.
+      await this.ctx.storage.put({ [NICK_STORAGE_KEY]: { ...this.nicks }, [NICK_NAMES_STORAGE_KEY]: { ...this.nickNames } });
+    } catch (err) {
+      this.nicks = Object.assign(Object.create(null), nicksBefore);
+      this.nickNames = Object.assign(Object.create(null), nickNamesBefore);
+      console.log(JSON.stringify({ level: 'error', ev: 'nick_put_failed', message: String(err && err.message).slice(0, 200) }));
+      return Response.json({ ok: false, reason: 'storage' }, { status: 500 });
+    }
+    this.nickNamesDirty = false;
+    this.rebuildAtIndex();
+    for (const e of this.ring) {
+      this.stampAts(e);
+      if (userKeyOf(e) !== key) continue;
+      if (nick) e.nick = nick; else delete e.nick;
+    }
+    this.broadcastEvent('nick', { key, nick });
+    console.log(JSON.stringify({ ev: 'nick_set', key, on: Boolean(nick), total: Object.keys(this.nicks).length }));
+    return Response.json({ ok: true, key, nick });
+  }
+
+  // Nicknames in @mentions (see mentionNicks in lib.js). A Twitch login is
+  // always a handle; nickNames adds the display name where it differs and
+  // the YouTube handle, which is the only thing a YouTube mention carries.
+  rebuildAtIndex() {
+    this.atIndex = new Map();
+    for (const key in this.nicks) {
+      const p = key.slice(0, 3);
+      if (p === 'tw:') this.atIndex.set(p + atHandle(key.slice(3)), this.nicks[key]);
+      if (this.nickNames[key]) this.atIndex.set(p + this.nickNames[key], this.nicks[key]);
+    }
+  }
+
+  // True when the stored mention name for this key changed.
+  learnAtName(key, user) {
+    const name = atHandle(user);
+    if (!name || this.nickNames[key] === name) return false;
+    if (key.startsWith('tw:') && name === atHandle(key.slice(3))) return false;
+    this.nickNames[key] = name;
+    return true;
+  }
+
+  // Persists nickNames from pushMessage, which is sync, so the write is not
+  // awaited. A failed write is logged and tried again on the next message
+  // from any nicknamed chatter (nickNamesDirty), so a learned name is not
+  // lost at the next hub restart.
+  saveNickNames() {
+    this.nickNamesDirty = false;
+    this.ctx.storage.put(NICK_NAMES_STORAGE_KEY, { ...this.nickNames }).catch((err) => {
+      this.nickNamesDirty = true;
+      console.log(JSON.stringify({ level: 'error', ev: 'nick_names_put_failed', message: String(err && err.message).slice(0, 200) }));
+    });
+  }
+
+  // Sets or removes msg.ats. Same platform only; sys rows are not relabelled.
+  stampAts(msg) {
+    const ats = this.atIndex.size && !msg.sys && typeof msg.text === 'string'
+      ? mentionNicks(msg.text, (h) => this.atIndex.get(msg.platform + ':' + h))
+      : null;
+    if (ats) msg.ats = ats; else delete msg.ats;
+  }
+
   // Single removal path for an SSE client — logs the stream's lifetime and
   // clears both the client set and its metadata. The enqueue-catch path used
   // to only delete from `this.clients` (bypassing cancel()), which is exactly
@@ -1581,7 +1779,6 @@ export class ChatHub {
       ...(data.firstMsg ? { firstMsg: true } : {}),
       ...(data.emotes && data.emotes.length ? { emotes: data.emotes } : {}),
       ...(data.emote && data.emote.id ? { emote: data.emote } : {}),
-      ...(data.pointsGigantify ? { pointsGigantify: true } : {}),
       ...(data.rewardGift ? { rewardGift: true } : {}),
       ...(data.gifs && data.gifs.length ? { gifs: data.gifs } : {}),
       ...(data.recovered ? { recovered: true } : {}),
@@ -1599,6 +1796,17 @@ export class ChatHub {
     if (platform === 'tw' && meta.ts) msg.twTs = meta.ts;
     if (platform === 'yt' && data.ytId) msg.ytId = data.ytId;
     if (platform === 'yt' && data.authorId) msg.authorId = data.authorId;
+    const nickKey = userKeyOf(msg);
+    if (nickKey && this.nicks[nickKey]) {
+      msg.nick = this.nicks[nickKey];
+      // A nicknamed chatter's current name is what others will @mention.
+      if (this.learnAtName(nickKey, msg.user)) {
+        this.rebuildAtIndex();
+        this.nickNamesDirty = true;
+      }
+      if (this.nickNamesDirty) this.saveNickNames();
+    }
+    this.stampAts(msg);
     if (platform === 'yt' && data.verified === true) msg.verified = true;
     // Twitch custom-reward chat messages: log id + login only (never the text).
     // Only the one reward named by MULTICHAT_TTS_REWARD_ID is marked readAloud;
@@ -1721,40 +1929,6 @@ export class ChatHub {
     }
   }
 
-  // Points-funded gigantify upgrade — same dedupe machinery as
-  // markSuperseded above, opposite outcome. channel.bits.use always renders
-  // its own separate gold row (mapEventToRow), so the matching plain PRIVMSG
-  // is redundant and gets hidden. The channel-points automatic-reward
-  // sibling never renders a row of its own (mapEventToRow returns null for
-  // it unconditionally — no amount, by design) — the matched PRIVMSG *is*
-  // the row, so it's mutated in place to carry pointsGigantify + the
-  // 3.0-scale emote instead of hidden. No broadcastEvent here, unlike
-  // markSuperseded: pushMessage's own broadcast (see ChatHub.pushMessage)
-  // has already sent this row live by the time either dedupe order reaches
-  // this function (handleIrcData always pushes before checking
-  // consumePendingGigantify; handleEventSub's IRC-first scan only ever
-  // finds rows already in the ring, which were broadcast on arrival too) —
-  // there is no client 'mark' handler that knows how to patch an
-  // already-rendered row's class + inject the gigantify image, so a
-  // same-shaped broadcast here would have no listener. This mutation is
-  // ring-authoritative; an already-open client's resume-reconnect replays
-  // only ids above its Last-Event-ID and never re-sends this row; only a
-  // fresh session (full page load) renders it upgraded. Same accepted
-  // flash/lag class as markSuperseded's own message-then-immediate-mark
-  // ordering, just without a live fix-up.
-  markPointsGigantify(entry, reason = {}) {
-    entry.pointsGigantify = true;
-    if (reason.emoteId) entry.emote = { id: reason.emoteId, name: reason.emoteName || '' };
-    console.log(JSON.stringify({
-      ev: 'points_gigantify_applied',
-      order: reason.order || null,
-      login: entry.login || null,
-      twId: entry.twId != null ? entry.twId : null,
-      emoteId: reason.emoteId || null,
-      emoteName: reason.emoteName || null,
-    }));
-  }
-
   // Gigantify an Emote double-display suppression, IRC-first half (the
   // common order — Twitch's IRC edge usually delivers the plain PRIVMSG
   // before the channel.bits.use webhook lands). Called from handleEventSub
@@ -1773,42 +1947,26 @@ export class ChatHub {
   // Fails open (does nothing) if the event carries no login or no emote
   // identifier — never touches the ring on incomplete data.
   //
-  // opts.points (default false) selects the event shape and the match
-  // outcome: channel.bits.use's gigantify_an_emote power_up carries
-  // power_up.emote.{id,name}; channel.channel_points_automatic_reward_
-  // redemption.add's v1 event carries no emote name at all, only
-  // message.emotes[0].id (see the internal gigantify investigation of
-  // 2026-08-01 / Twitch's own event schema) — id-only is fine, gigantifyRowMatches'
-  // id-tier match never needs a name. A match supersedes (bits — the
-  // matched PRIVMSG is a redundant duplicate of the separately-pushed gold
-  // row) or upgrades in place (points — see markPointsGigantify; there is
-  // no separate row to be redundant with).
-  handleGigantifyDedupe(event, eventTs, opts = {}) {
-    const points = !!opts.points;
+  // channel.bits.use's gigantify_an_emote power_up carries
+  // power_up.emote.{id,name}. A match supersedes the PRIVMSG (it is a
+  // redundant duplicate of the separately-pushed gold row).
+  handleGigantifyDedupe(event, eventTs) {
     const login = typeof event.user_login === 'string' ? event.user_login.toLowerCase() : '';
-    let emoteName = '';
-    let emoteId = '';
-    if (points) {
-      const firstEmote = event.message && Array.isArray(event.message.emotes) ? event.message.emotes[0] : null;
-      emoteId = firstEmote && typeof firstEmote.id === 'string' ? firstEmote.id : '';
-    } else {
-      emoteName = event.power_up && event.power_up.emote && typeof event.power_up.emote.name === 'string'
-        ? event.power_up.emote.name
-        : '';
-      emoteId = event.power_up && event.power_up.emote && typeof event.power_up.emote.id === 'string'
-        ? event.power_up.emote.id
-        : '';
-    }
+    const emoteName = event.power_up && event.power_up.emote && typeof event.power_up.emote.name === 'string'
+      ? event.power_up.emote.name
+      : '';
+    const emoteId = event.power_up && event.power_up.emote && typeof event.power_up.emote.id === 'string'
+      ? event.power_up.emote.id
+      : '';
     if (!login || (!emoteName && !emoteId)) return;
     const now = Date.now();
     const candidates = selectGigantifyCandidates(this.ring, { login, emoteName, emoteId, now });
     const match = pickGigantifyCandidate(candidates, eventTs);
     if (match) {
-      if (points) this.markPointsGigantify(match, { order: 'irc_first', emoteId, emoteName });
-      else this.markSuperseded(match, { order: 'irc_first', emoteName, emoteId, eventTs });
+      this.markSuperseded(match, { order: 'irc_first', emoteName, emoteId, eventTs });
       return;
     }
-    this.pendingGigantifies.push({ login, emoteName, emoteId, ts: now, points });
+    this.pendingGigantifies.push({ login, emoteName, emoteId, ts: now });
     while (this.pendingGigantifies.length > PENDING_MOD_MAX) this.pendingGigantifies.shift();
   }
 
@@ -1915,6 +2073,18 @@ export class ChatHub {
   // text.runs), ellipsized by the caller before this is invoked.
   applyYtModeChange(text) {
     this.pushMessage('yt', { sys: 'modechange', text });
+  }
+
+  // Incoming redirect reuses the Twitch raid row end to end (sys:'raid': purple
+  // banner via buildRow, buzz via emitCategory/addRow, never spoken — every
+  // raid consumer reads sys/text only, none needs a Twitch field). Outgoing is
+  // a plain gray silent row, same path as modechange above.
+  applyYtRedirect({ dir, name }) {
+    if (dir === 'in') {
+      this.pushMessage('yt', { user: name, sys: 'raid', text: `${name} redirected their viewers here` });
+    } else {
+      this.pushMessage('yt', { sys: 'redirectout', text: `Redirecting viewers to ${name}` });
+    }
   }
 
   applyClearchat(result) {
@@ -2164,6 +2334,15 @@ export class ChatHub {
     if (!this.env.TWITCH_CLIENT_ID || !this.env.TWITCH_CLIENT_SECRET) return null;
     const now = Date.now();
     if (this.twToken && now < this.twTokenExp) return this.twToken;
+    // Concurrent callers on a cold DO share one request instead of each POSTing.
+    if (!this._twAppTokenInflight) {
+      this._twAppTokenInflight = this.fetchTwitchAppToken().finally(() => { this._twAppTokenInflight = null; });
+    }
+    return this._twAppTokenInflight;
+  }
+
+  async fetchTwitchAppToken() {
+    const now = Date.now();
     try {
       const res = await spannedFetch('app_token', () => fetch('https://id.twitch.tv/oauth2/token', {
         method: 'POST',
@@ -2297,6 +2476,14 @@ export class ChatHub {
   async getTwitchUserToken() {
     const now = Date.now();
     if (this.twUserToken && now < this.twUserTokenExp) return this.twUserToken;
+    // Twitch rotates the refresh token on use: two concurrent refreshes would replay the same one. Share the in-flight chain.
+    if (!this._twUserTokenInflight) {
+      this._twUserTokenInflight = this.refreshTwitchUserTokenChain().finally(() => { this._twUserTokenInflight = null; });
+    }
+    return this._twUserTokenInflight;
+  }
+
+  async refreshTwitchUserTokenChain() {
     const stored = await this.ctx.storage.get(TW_USER_REFRESH_TOKEN_KEY);
     const seed = this.env.TWITCH_USER_REFRESH_TOKEN;
     const primary = stored || seed;
@@ -2323,6 +2510,10 @@ export class ChatHub {
           client_id: this.env.TWITCH_CLIENT_ID,
           client_secret: this.env.TWITCH_CLIENT_SECRET,
         }),
+        // Longer than TWITCH_API_TIMEOUT_MS on purpose: Twitch rotates the
+        // refresh token on use, so aborting a slow-but-successful response
+        // would throw away the only copy of the new token.
+        signal: AbortSignal.timeout(TW_USER_REFRESH_TIMEOUT_MS),
       }));
       if (!res.ok) return null;
       const body = await res.json();
@@ -2349,7 +2540,7 @@ export class ChatHub {
       if (!token) return;
       const res = await spannedFetch('follower_poll', () => fetch(
         `https://api.twitch.tv/helix/channels/followers?broadcaster_id=${encodeURIComponent(this.env.TWITCH_BROADCASTER_ID)}`,
-        { headers: { 'Client-Id': this.env.TWITCH_CLIENT_ID, 'Authorization': `Bearer ${token}` } }
+        { headers: { 'Client-Id': this.env.TWITCH_CLIENT_ID, 'Authorization': `Bearer ${token}` }, signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS) }
       ));
       if (res.status === 401) {
         // Access token invalid mid-lifetime — drop only the cached access
@@ -2417,31 +2608,6 @@ export class ChatHub {
       });
   }
 
-  // Reconciles Twitch's actual subscription state against buildDesiredSubs.
-  // No-ops (leaving esAllHealthy untouched) whenever EVENTSUB_SECRET or
-  // TWITCH_BROADCASTER_ID is unset, or the origin isn't public https — same
-  // degrade-to-hidden shape as the other optional Twitch features, and it
-  // never attempts to create a subscription with an empty transport secret.
-  // Lists WITHOUT a status filter — status-blind listing is required to see
-  // failed/revoked/pending subs at all, not just enabled ones. Per-desired-sub
-  // handling:
-  //   exact match (type+version+callback+condition), status enabled
-  //     -> healthy, leave alone
-  //   exact match, webhook_callback_verification_pending within 10min grace
-  //     -> mid-handshake, leave alone, not yet healthy
-  //   exact match, any other status (dead: revoked/failed/stuck-pending/...)
-  //     -> loud ev log + delete+recreate
-  //   same slot (type+callback+condition) but WRONG version
-  //     -> loud ev log + delete the wrong-version sub, then create the
-  //        correct one. Matching on version is required: without it, a
-  //        stale/wrong-version enabled sub would be silently left running
-  //        forever (violates the v1 pin) — and naively creating a new one
-  //        without deleting the old would leave Twitch with two enabled subs
-  //        of the same type, double-delivering every event.
-  //   no match at all -> create
-  // A 409 on create is benign (already exists, e.g. a race with a prior
-  // ensure) and never fails the routine. esAllHealthy is set true only if
-  // every desired sub ended this pass as an exact, enabled match.
   // One-time diagnostic (per DO lifetime, gated by esScopeChecked) for the
   // 403-vs-400 split found in a 2026-07-25 log audit: creates use an app
   // access token (getTwitchAppToken), but redemption/ad_break subscription
@@ -2464,6 +2630,7 @@ export class ChatHub {
       }
       const res = await spannedFetch('eventsub_scope_check', () => fetch('https://id.twitch.tv/oauth2/validate', {
         headers: { 'Authorization': `OAuth ${token}` },
+        signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS),
       }));
       if (!res.ok) {
         console.error(JSON.stringify({ ev: 'eventsub_scope_check', ok: false, status: res.status }));
@@ -2508,6 +2675,31 @@ export class ChatHub {
     }
   }
 
+  // Reconciles Twitch's actual subscription state against buildDesiredSubs.
+  // No-ops (leaving esAllHealthy untouched) whenever EVENTSUB_SECRET or
+  // TWITCH_BROADCASTER_ID is unset, or the origin isn't public https — same
+  // degrade-to-hidden shape as the other optional Twitch features, and it
+  // never attempts to create a subscription with an empty transport secret.
+  // Lists WITHOUT a status filter — status-blind listing is required to see
+  // failed/revoked/pending subs at all, not just enabled ones. Per-desired-sub
+  // handling:
+  //   exact match (type+version+callback+condition), status enabled
+  //     -> healthy, leave alone
+  //   exact match, webhook_callback_verification_pending within 10min grace
+  //     -> mid-handshake, leave alone, not yet healthy
+  //   exact match, any other status (dead: revoked/failed/stuck-pending/...)
+  //     -> loud ev log + delete+recreate
+  //   same slot (type+callback+condition) but WRONG version
+  //     -> loud ev log + delete the wrong-version sub, then create the
+  //        correct one. Matching on version is required: without it, a
+  //        stale/wrong-version enabled sub would be silently left running
+  //        forever (violates the v1 pin) — and naively creating a new one
+  //        without deleting the old would leave Twitch with two enabled subs
+  //        of the same type, double-delivering every event.
+  //   no match at all -> create
+  // A 409 on create is benign (already exists, e.g. a race with a prior
+  // ensure) and never fails the routine. esAllHealthy is set true only if
+  // every desired sub ended this pass as an exact, enabled match.
   async ensureEventSubSubscriptions(origin) {
     if (!origin || !origin.startsWith('https:')) return; // no public callback reachable (local dev)
     if (!this.env.EVENTSUB_SECRET || !this.env.TWITCH_BROADCASTER_ID) return;
@@ -2611,6 +2803,7 @@ export class ChatHub {
       const url = `https://api.twitch.tv/helix/eventsub/subscriptions${cursor ? `?after=${encodeURIComponent(cursor)}` : ''}`;
       const res = await spannedFetch('eventsub_list', () => fetch(url, {
         headers: { 'Client-Id': this.env.TWITCH_CLIENT_ID, 'Authorization': `Bearer ${token}` },
+        signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS),
       }));
       if (!res.ok) {
         const bodyText = await res.text().catch(() => '');
@@ -2668,6 +2861,7 @@ export class ChatHub {
           condition: want.condition,
           transport: { method: 'webhook', callback, secret: this.env.EVENTSUB_SECRET },
         }),
+        signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS),
       }));
       if (res.status === 409) {
         console.log(JSON.stringify({ ev: 'eventsub_create_conflict', type: want.type })); // benign — already exists
@@ -2709,6 +2903,7 @@ export class ChatHub {
       const res = await spannedFetch('eventsub_delete', () => fetch(`https://api.twitch.tv/helix/eventsub/subscriptions?id=${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'Client-Id': this.env.TWITCH_CLIENT_ID, 'Authorization': `Bearer ${token}` },
+        signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS),
       }));
       if (!res.ok && res.status !== 404) {
         console.error(JSON.stringify({ ev: 'eventsub_delete_failed', id, status: res.status }));
@@ -3007,10 +3202,8 @@ export class ChatHub {
           // Gigantify double-display suppression, EventSub-first order — see
           // consumePendingGigantify/handleGigantifyDedupe. Only ever consumes
           // a pending entry this PRIVMSG's own login+text actually matches;
-          // a bits-funded hit supersedes the just-pushed row via markSuperseded
-          // (handleGigantifyDedupe's IRC-first branch uses the same path), a
-          // points-funded hit upgrades it in place via markPointsGigantify
-          // instead — one correlation mechanism, two outcomes.
+          // a hit supersedes the just-pushed row via markSuperseded
+          // (handleGigantifyDedupe's IRC-first branch uses the same path).
           const pushed = this.pushMessage('tw', privmsg, ircMeta(line, lineTags));
           // The row has landed; a failure in the dedupe step must leave it as the
           // plain row (best state held), never half-applied, and must not reach
@@ -3018,13 +3211,7 @@ export class ChatHub {
           const before = { ...pushed };
           try {
             const pendingHit = this.consumePendingGigantify(pushed.login, pushed.text, pushed.emotes);
-            if (pendingHit && pendingHit.points) {
-              this.markPointsGigantify(pushed, {
-                order: 'eventsub_first',
-                emoteId: pendingHit.emoteId,
-                emoteName: pendingHit.emoteName,
-              });
-            } else if (pendingHit) {
+            if (pendingHit) {
               this.markSuperseded(pushed, {
                 order: 'eventsub_first',
                 emoteName: pendingHit.emoteName,
@@ -3284,36 +3471,23 @@ function pushGifEntry(part, textLength, out) {
   return null;
 }
 
-// Authoritative (worker-side) allowlist for Twitch GIF image hosts — same
-// shape as isAllowedEmojiHost below for YouTube. https only, host must be
-// exactly "media<N>.giphy.com" (N optional) — a suffix/prefix trick like
-// "evil.giphy.com.attacker.example" or "media.giphy.com.evil.example" must
-// never match. Docs say the URL must be rendered exactly as given, never
-// modified — this only decides accept/reject, never rewrites the string.
-const GIF_HOST_RE = /^media\d*\.giphy\.com$/;
-
-function isAllowedGifHost(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    if (u.protocol !== 'https:') return false;
-    return GIF_HOST_RE.test(u.hostname);
-  } catch {
-    return false;
-  }
-}
-
 // Host-validates each structurally-valid gif entry from parseGifs. Reject ->
 // keep the entry (client still renders the bracketed alt text) but drop the
 // url; log gif_host_rejected {host} (host only, never full URL). Accept ->
 // log gif_host_accepted {host}, unsampled (unlike the YouTube emoji
 // accept-log, which samples — GIF volume is expected to be far lower).
+// The allowlist itself is isAllowedGifUrl (lib.js): https only, host exactly
+// "media<N>.giphy.com" (N optional), so a suffix/prefix trick like
+// "evil.giphy.com.attacker.example" never matches. Docs say the URL must be
+// rendered exactly as given, never modified: this only decides accept/reject,
+// never rewrites the string.
 function sanitizeGifs(gifs) {
   const out = [];
   for (const g of gifs) {
     const entry = { start: g.start, end: g.end, id: g.id };
     let host = null;
     try { host = new URL(g.url).hostname; } catch { /* leave null */ }
-    if (isAllowedGifHost(g.url)) {
+    if (isAllowedGifUrl(g.url)) {
       entry.url = g.url;
       console.log(JSON.stringify({ ev: 'gif_host_accepted', host }));
     } else {
@@ -3324,7 +3498,10 @@ function sanitizeGifs(gifs) {
   return out;
 }
 
+// Null prototype on both tables: msg-id is a wire value, so `constructor` or
+// `toString` must miss rather than resolve to an inherited member.
 const USERNOTICE_KIND = {
+  __proto__: null,
   sub: 'sub',
   resub: 'sub',
   subgift: 'giftsub',
@@ -3336,6 +3513,7 @@ const USERNOTICE_KIND = {
 // raid/announcement/viewermilestone render as gray info rows (sys), never
 // gold/.paid like subs.
 const USERNOTICE_SYS = {
+  __proto__: null,
   raid: 'raid',
   announcement: 'announce',
   viewermilestone: 'viewermilestone',
@@ -3380,14 +3558,10 @@ export function parseUsernotice(line, preParsedTags) {
   // burst tied to a channel-points reward redemption, not new real money —
   // same precedent as redeem, never gold") already classified it correctly
   // as a generic points-funded notice, unrelated to any specific reward.
-  // Emote gigantify (bits- or points-funded) never carries a `msg-id` at
+  // Emote gigantify never carries a `msg-id` at
   // all — PRIVMSG has no such tag, `msg-id` is USERNOTICE-only — see the
-  // internal gigantify investigation of 2026-08-01 (lines 14-19,84-86). The real
-  // points-funded gigantify signal is
-  // `channel.channel_points_automatic_reward_redemption.add`
-  // (`reward.type === 'gigantify_an_emote'`), wired below via
-  // handleGigantifyDedupe/consumePendingGigantify with a `points` marker —
-  // see ChatHub.handleEventSub. This branch just renders rewardgift as its
+  // internal gigantify investigation of 2026-08-01 (lines 14-19,84-86).
+  // This branch just renders rewardgift as its
   // own plain gray row (`rewardGift` flag, `.msg.reward-gift`), carrying
   // whatever ordinary inline emotes the accompanying text has via the
   // standard plural `emotes` tag — never the singular gigantify-sized
@@ -3645,6 +3819,26 @@ export function sanitizeYtReactions(body) {
   return { emoji: Object.fromEntries(entries), intensity };
 }
 
+// YouTube live-redirect ingest validation. dir is exactly in|out; name is
+// attacker-influenced banner text, so control/bidi/line-separator characters
+// are stripped, whitespace collapsed, and the length capped (never trusted to
+// render as markup — every sink uses textContent); bannerId must match the
+// anchored pattern the poller also enforces (tools/yt-poller/redirect.mjs).
+// Returns null (reject the whole POST) on any miss.
+const YT_REDIRECT_NAME_MAX = 100;
+const YT_REDIRECT_BANNER_ID_RE = /^[A-Za-z0-9_\-+=/.]{1,128}$/;
+const YT_REDIRECT_STRIP_RE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g;
+
+export function sanitizeYtRedirect(body) {
+  if (!body || typeof body !== 'object') return null;
+  if (body.dir !== 'in' && body.dir !== 'out') return null;
+  if (typeof body.name !== 'string') return null;
+  if (typeof body.bannerId !== 'string' || !YT_REDIRECT_BANNER_ID_RE.test(body.bannerId)) return null;
+  const name = ellipsize(body.name.replace(YT_REDIRECT_STRIP_RE, ' ').replace(/\s+/g, ' ').trim(), YT_REDIRECT_NAME_MAX);
+  if (!name) return null;
+  return { dir: body.dir, name, bannerId: body.bannerId };
+}
+
 // FIFO-bounded Set insert, shared by both platforms' dedupe guards
 // (recentTwitchIds, recentYtIds). Re-adding an existing value is a no-op —
 // native Set semantics don't reorder it, so it doesn't get a fresh eviction
@@ -3704,7 +3898,7 @@ export function filterRecoveredMessages(lines, { cutoffTs, floorTs, seenIds }) {
   return recovered;
 }
 
-// Authoritative (worker-side) allowlist for YouTube emoji image hosts.
+// Allowlist for YouTube emoji image hosts (implemented as isAllowedEmojiUrl in lib.js).
 // ggpht.com/googleusercontent.com serve member-custom emoji; gstatic.com
 // serves YouTube's own globally-supported (non-member) emoji images — added
 // alongside the class (b) fix in normalize.mjs (PR #40, internal audit
@@ -3724,19 +3918,6 @@ export function filterRecoveredMessages(lines, { cutoffTs, floorTs, seenIds }) {
 // this fires on every accepted emoji entry during an active stream, so full
 // logging would be noise; 2% is enough to see the host distribution.
 const EMOJI_HOST_ACCEPTED_LOG_SAMPLE_RATE = 0.02;
-
-function isAllowedEmojiHost(urlStr) {
-  try {
-    const u = new URL(urlStr);
-    if (u.protocol !== 'https:') return false;
-    const host = u.hostname;
-    return host === 'ggpht.com' || host.endsWith('.ggpht.com')
-      || host === 'googleusercontent.com' || host.endsWith('.googleusercontent.com')
-      || host === 'gstatic.com' || host.endsWith('.gstatic.com');
-  } catch {
-    return false;
-  }
-}
 
 // Validates+cleans an incoming emotes array against `text` (already
 // length-capped). Two distinct failure modes, deliberately different outcomes:
@@ -3763,7 +3944,7 @@ function sanitizeYtEmotes(emotes, text) {
     const entry = { start, end };
     if (typeof alt === 'string' && alt) entry.alt = alt.length > 64 ? alt.slice(0, 64) : alt;
     if (typeof url === 'string' && url) {
-      if (isAllowedEmojiHost(url)) {
+      if (isAllowedEmojiUrl(url)) {
         entry.url = url;
         if (Math.random() < EMOJI_HOST_ACCEPTED_LOG_SAMPLE_RATE) {
           let host = null;
@@ -3867,17 +4048,6 @@ export function buildDesiredSubs(broadcasterId) {
     { type: 'channel.hype_train.end', version: '2', condition },
     { type: 'channel.ad_break.begin', version: '1', condition },
     { type: 'channel.bits.use', version: '1', condition },
-    // Points-funded sibling of channel.bits.use above — same standing rule
-    // ("EventSub subscribes only to what IRC cannot see") applies: emote
-    // gigantify never sets any IRC tag regardless of funding source (see
-    // the internal gigantify investigation of 2026-08-01), so this is the only way to
-    // see the channel-points-funded half. Unlike bits.use it never renders
-    // its own row (see mapEventToRow) — it only feeds the
-    // pendingGigantifies correlation so the matching PRIVMSG itself carries
-    // pointsGigantify. Same channel:read:redemptions scope as the
-    // custom-reward-redemption sub above (see EVENTSUB_SCOPE_BY_TYPE) — no
-    // new consent needed for this sub specifically.
-    { type: 'channel.channel_points_automatic_reward_redemption.add', version: '1', condition },
     // channel.moderate v2 — own condition object (needs moderator_user_id,
     // the other five don't). moderator_user_id here is an authorization
     // identity (must match the granting user), not an actor filter: Twitch's
@@ -4059,21 +4229,6 @@ export function mapEventToRow(subType, event) {
       console.log(JSON.stringify({ ev: 'bits_use_unmapped', branch: 'unrecognized_type', type: event.type }));
       return null; // unrecognized future `type` value — fail closed
     }
-    // Points-funded sibling of channel.bits.use above — never renders its
-    // own row, unlike bits (no amount, by design: a channel-points
-    // redemption isn't real money, same precedent as the plain `redeem`
-    // sys row). gigantify_an_emote is routed to the pendingGigantifies
-    // correlation in ChatHub.handleEventSub *before* this mapper runs,
-    // which upgrades the matched PRIVMSG in place (markPointsGigantify) —
-    // this case only logs every other reward_type for visibility; nothing
-    // else about this subscription is currently mapped to a chat row.
-    case 'channel.channel_points_automatic_reward_redemption.add': {
-      const rewardType = event.reward && event.reward.type;
-      if (rewardType !== 'gigantify_an_emote') {
-        console.log(JSON.stringify({ ev: 'automatic_reward_redemption_unmapped', rewardType: rewardType || null }));
-      }
-      return null;
-    }
     // Rendered set is 11 of the ~30 possible `action` values: the core 6
     // (timeout/ban/unban/untimeout/delete/warn) plus the 5 shared_chat_*
     // variants — un-deferred because IRC has no shared-chat-aware row to
@@ -4195,7 +4350,7 @@ export function isEmittable(msg, { floor, spokenIds, now }) {
 // rather than relying on that invariant silently.
 export function formatUtterance(msg, extra, sayAs) {
   const label = TTS_LABELS[msg.kind] || msg.kind;
-  const parts = [spokenSenderName(msg.user, extra, sayAs), label];
+  const parts = [spokenSenderName(msg.nick || msg.user, extra, sayAs), label];
   if (
     msg.kind === 'sub'
     && typeof msg.streakMonths === 'number'
@@ -4218,7 +4373,7 @@ export function formatUtterance(msg, extra, sayAs) {
 export function formatOverlayUtterance(msg, { speakBody, extra, sayAs }) {
   const base = formatUtterance(msg, extra, sayAs);
   if (!speakBody || !msg.text) return base;
-  const body = sanitizeSpokenBody(msg.text, 120, extra, sayAs);
+  const body = sanitizeSpokenBody(msg.text, 120, extra, sayAs, msg.ats);
   return body ? `${base}, ${body}` : base;
 }
 
@@ -4285,6 +4440,15 @@ export function versionMismatch(clientVersion, serverVersion) {
   const hasClient = clientVersion !== undefined && clientVersion !== null && clientVersion !== '';
   const hasServer = serverVersion !== undefined && serverVersion !== null && serverVersion !== '';
   return hasClient && hasServer && clientVersion !== serverVersion;
+}
+
+// Overlay auto-reload gate: true when the OBS browser source should reload
+// itself because the server is on a different version. Never while TTS is
+// busy, and never twice inside minGapMs, so a bad rollout cannot loop.
+export function overlayReloadDue({ clientVersion, serverVersion, lastReloadAt, now, minGapMs, busy }) {
+  if (busy) return false;
+  if (!versionMismatch(clientVersion, serverVersion)) return false;
+  return !(lastReloadAt > 0 && now - lastReloadAt < minGapMs);
 }
 
 // forensics rec 1: the only staleness predicate — shared by the
@@ -4408,14 +4572,14 @@ function pageHtml(myName, extraCurses, sayAs) {
   .msg .xlate { display: block; width: 100%; font-size: 0.92em; color: var(--sheet-muted, #9aa); padding: 2px 0 0 0; }
   .msg .xlate-label { font-style: italic; opacity: 0.8; margin-right: 6px; }
   .msg.paid { background: rgba(255, 200, 0, 0.1); border-left: 3px solid #ffc700; padding-left: 6px; margin-left: -9px; }
-  .msg.points-gigantify, .msg.reward-gift { background: rgba(138, 138, 144, 0.12); border-left: 3px solid #8a8a90; padding-left: 6px; margin-left: -9px; }
+  .msg.reward-gift { background: rgba(138, 138, 144, 0.12); border-left: 3px solid #8a8a90; padding-left: 6px; margin-left: -9px; }
   .msg.recovered { opacity: .55; }
   .badge { display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; text-transform: uppercase; margin-right: 5px; }
   .badge.tw { background: #9146FF; color: #fff; }
   .badge.yt { background: #FF0000; color: #fff; }
   .amount { display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 4px; background: #ffc700; color: #1a1400; margin-right: 5px; }
   .user { font-weight: 600; margin-right: 4px; }
-  #feed .user { cursor: pointer; }
+  #feed .user { cursor: pointer; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
   /* Long-name layout (PWA only; the overlay has its own CSS). Non-gold rows:
      the sender name is a nowrap inline-block capped at 60% of the row, so
      the platform badge and the name always share line one and an overlong
@@ -4425,8 +4589,8 @@ function pageHtml(myName, extraCurses, sayAs) {
      keep the full name: the badge turns inline so it is glued to the first
      characters of the name, and a long name wraps instead of dropping the
      badge onto a line of its own. */
-  .msg:not(.paid):not(.points-gigantify) > .user { display: inline-block; max-width: 60%; vertical-align: bottom; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .msg.paid > .badge, .msg.points-gigantify > .badge { display: inline; }
+  .msg:not(.paid) > .user { display: inline-block; max-width: 60%; vertical-align: bottom; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .msg.paid > .badge { display: inline; }
   .user.mod { color: var(--role-mod); }
   .user.paid { color: #ffc700; }
   .user.member { color: var(--role-member); }
@@ -4488,6 +4652,10 @@ function pageHtml(myName, extraCurses, sayAs) {
   #sheetStatsText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   #sheetCopy { display: flex; gap: 6px; flex-shrink: 0; }
   #sheetCopy.hidden { display: none; }
+  #sheetNick { display: flex; gap: 6px; padding: 4px 12px 8px; }
+  #sheetNick.hidden { display: none; }
+  #nickInput { flex: 1; min-width: 0; font-size: 16px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--sheet-border); background: transparent; color: inherit; }
+  #nickSave { padding: 6px 12px; border-radius: 6px; background: var(--sheet-border); color: inherit; border: 0; cursor: pointer; }
   #sheetCopy button { padding: 2px 8px; font-size: 12px; border-radius: 6px; background: var(--sheet-border); color: inherit; border: 0; cursor: pointer; }
   #sheetList { overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 6px 10px; }
   /* iOS scroll-lock while the sheet is open: the feed behind the backdrop
@@ -4518,7 +4686,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   <input id="tokenInput" type="text" placeholder="paste token" autocomplete="off">
   <button id="tokenSubmit">Connect</button>
 </div>
-<div id="sheetBackdrop"><div id="sheet" role="dialog" aria-modal="true"><div id="sheetHead"><span id="sheetTitle"></span><button id="sheetClose" type="button" aria-label="Close">&times;</button></div><div id="sheetStats"><span id="sheetStatsText"></span><span id="sheetCopy"><button id="copyAt" type="button" aria-label="Copy at-handle">@</button></span></div><div id="sheetList"></div></div></div>
+<div id="sheetBackdrop"><div id="sheet" role="dialog" aria-modal="true"><div id="sheetHead"><span id="sheetTitle"></span><button id="sheetClose" type="button" aria-label="Close">&times;</button></div><div id="sheetStats"><span id="sheetStatsText"></span><span id="sheetCopy"><button id="copyAt" type="button" aria-label="Copy at-handle">@</button></span></div><form id="sheetNick"><input id="nickInput" type="text" maxlength="${NICK_MAX_LEN}" placeholder="Nickname (shown and spoken)" aria-label="Nickname" autocomplete="off" autocapitalize="words" enterkeyhint="done"><button id="nickSave" type="submit">Save</button></form><div id="sheetList"></div></div></div>
 <script>
 (function () {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -4589,6 +4757,10 @@ function pageHtml(myName, extraCurses, sayAs) {
   let sheetHandle = '';
   let copyAtTimer = 0;
   let sheetLastFocus = null;
+  let nickSaveTimer = 0;
+  const sheetNick = document.getElementById('sheetNick');
+  const nickInput = document.getElementById('nickInput');
+  const nickSave = document.getElementById('nickSave');
 
   // forensics rec 5: minimal error beacon — this investigation hit a hard
   // wall trying to explain a reported red YT chip with no way to see what
@@ -4694,6 +4866,9 @@ function pageHtml(myName, extraCurses, sayAs) {
   const TTS_BOT_NAMES = ${jsonForScript(TTS_BOT_NAMES)};
   const TTS_CHAT_MAX_AGE_MS = ${TTS_CHAT_MAX_AGE_MS};
   const TTS_QUEUE_CAP = ${TTS_QUEUE_CAP};
+  const TTS_STALL_BASE_MS = ${TTS_STALL_BASE_MS};
+  const TTS_STALL_PER_CHAR_MS = ${TTS_STALL_PER_CHAR_MS};
+  const TTS_STALL_MAX_MS = ${TTS_STALL_MAX_MS};
   const TTS_CHAT_TEXT_MAX = ${TTS_CHAT_TEXT_MAX};
   const TTS_MODE_ICONS = ${jsonForScript(TTS_MODE_ICONS)};
   const TTS_MUTE_KEY = ${jsonForScript(TTS_MUTE_KEY)};
@@ -4766,6 +4941,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   ${formatChatUtterance}
   ${readoutUtterance}
   ${enqueueSpeechItem}
+  ${ttsStallMs}
   ${parseTtsCommand}
   ${applyTtsCommand}
   ${formatCount}
@@ -4780,6 +4956,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   ${shouldForceYtReconnect}
   ${createSeenIdGate}
   ${userKeyOf}
+  ${relabelRow}
   ${createMessageStore}
   ${parseAmountNumber}
   ${splitAmountCurrency}
@@ -4888,6 +5065,13 @@ function pageHtml(myName, extraCurses, sayAs) {
   let speaking = false;
   let keepaliveTimer = null;
   let speechGeneration = 0;
+  // Android Chrome: speechSynthesis.pause() behaves like cancel() and resume()
+  // does not bring the line back, so the desktop keepalive would kill speech there.
+  const TTS_IS_ANDROID = /Android/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+  // Strong reference to the utterance being spoken: Chrome can garbage-collect
+  // an unreferenced utterance mid-speech and then never fires onend.
+  let currentUtter = null;
+  let stallTimer = null;
 
   function updateSpeakToggleLabel() {
     speakToggle.textContent = TTS_MODE_ICONS[ttsMode];
@@ -4903,7 +5087,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   }
 
   function startKeepalive() {
-    if (keepaliveTimer) return;
+    if (keepaliveTimer || TTS_IS_ANDROID) return;
     keepaliveTimer = setInterval(() => {
       if (window.speechSynthesis.speaking) {
         window.speechSynthesis.pause();
@@ -4912,8 +5096,14 @@ function pageHtml(myName, extraCurses, sayAs) {
     }, 10_000);
   }
 
+  function clearSpeechWatch() {
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+    currentUtter = null;
+  }
+
   function stopSpeaking() {
     speechGeneration++;
+    clearSpeechWatch();
     speechQueue = [];
     currentSpeech = null;
     speaking = false;
@@ -4932,6 +5122,7 @@ function pageHtml(myName, extraCurses, sayAs) {
     currentSpeech = null;
     speaking = false;
     if (window.speechSynthesis) { try { window.speechSynthesis.cancel(); } catch {} }
+    clearSpeechWatch();
     if (speechQueue.length) speakNext();
   }
 
@@ -4944,13 +5135,26 @@ function pageHtml(myName, extraCurses, sayAs) {
       currentSpeech = item;
       const gen = speechGeneration;
       const utter = new SpeechSynthesisUtterance(item.text);
-      utter.onend = () => { if (gen === speechGeneration) { currentSpeech = null; speakNext(); } };
-      utter.onerror = () => { if (gen === speechGeneration) { currentSpeech = null; speakNext(); } };
+      utter.onend = () => { if (gen === speechGeneration && currentUtter === utter) { clearSpeechWatch(); currentSpeech = null; speakNext(); } };
+      utter.onerror = () => { if (gen === speechGeneration && currentUtter === utter) { clearSpeechWatch(); currentSpeech = null; speakNext(); } };
+      clearSpeechWatch();
+      currentUtter = utter;
+      // No end event in time (Android can drop onend): skip the line and move on.
+      // The currentUtter identity check makes a late or un-cleared timer harmless.
+      stallTimer = setTimeout(() => {
+        if (currentUtter !== utter) return;
+        speechGeneration++;
+        try { window.speechSynthesis.cancel(); } catch {}
+        clearSpeechWatch();
+        currentSpeech = null;
+        speakNext();
+      }, ttsStallMs(item.text));
       window.speechSynthesis.speak(utter);
       return;
     }
     speaking = false;
     currentSpeech = null;
+    clearSpeechWatch();
   }
 
   function maybeSpeak(msg) {
@@ -4989,6 +5193,7 @@ function pageHtml(myName, extraCurses, sayAs) {
     speechQueue = speechQueue.filter((it) => !it.announce);
     if (currentSpeech && currentSpeech.announce) {
       speechGeneration++;
+      clearSpeechWatch();
       try { window.speechSynthesis.cancel(); } catch {}
       currentSpeech = null;
       speaking = false;
@@ -5117,17 +5322,63 @@ function pageHtml(myName, extraCurses, sayAs) {
     requestTranslation(row);
   }
   sheetList.addEventListener('click', onTextTap);
-  feed.addEventListener('click', (e) => {
-    const t = e.target;
+  function nameKeyAt(t) {
     const u = t && t.closest ? t.closest('span.user') : null;
-    if (!u) { onTextTap(e); return; }
-    const row = u.closest('.msg');
-    if (!row) return;
+    const row = u ? u.closest('.msg') : null;
+    if (!row) return null;
     const d = row.dataset;
-    const key = d.login ? 'tw:' + d.login : (d.ytauthor ? 'yt:' + d.ytauthor : null);
-    if (!key) return;
-    openSheet(key);
+    return d.login ? 'tw:' + d.login : (d.ytauthor ? 'yt:' + d.ytauthor : null);
+  }
+  feed.addEventListener('click', (e) => {
+    if (pressFired) { pressFired = false; return; }
+    const t = e.target;
+    if (!(t && t.closest && t.closest('span.user'))) { onTextTap(e); return; }
+    const key = nameKeyAt(t);
+    if (key) openSheet(key);
   });
+  // Long-press a name (${NICK_PRESS_MS} ms, finger still): same sheet with the nickname
+  // field focused. Scrolling cancels it (pointercancel / the move slop). The
+  // click some browsers fire on release is swallowed via pressFired, on the
+  // feed and on the backdrop (iOS may hit-test the release onto the backdrop
+  // that just opened); any new pointerdown clears the flag.
+  let pressTimer = 0;
+  let pressFired = false;
+  let pressX = 0;
+  let pressY = 0;
+  function pressCancel() { clearTimeout(pressTimer); pressTimer = 0; }
+  document.addEventListener('pointerdown', () => { pressFired = false; }, true);
+  feed.addEventListener('pointerdown', (e) => {
+    pressCancel();
+    const key = nameKeyAt(e.target);
+    if (!key) return;
+    pressX = e.clientX;
+    pressY = e.clientY;
+    pressTimer = setTimeout(() => { pressTimer = 0; pressFired = true; openSheet(key, true); }, ${NICK_PRESS_MS});
+  });
+  feed.addEventListener('pointermove', (e) => {
+    if (pressTimer && Math.hypot(e.clientX - pressX, e.clientY - pressY) > 10) pressCancel();
+  });
+  feed.addEventListener('pointerup', pressCancel);
+  feed.addEventListener('pointercancel', pressCancel);
+  feed.addEventListener('pointerleave', pressCancel);
+  feed.addEventListener('contextmenu', (e) => { if (nameKeyAt(e.target)) e.preventDefault(); });
+  // Nickname save: the server cleans and stores it; the label change itself
+  // arrives for every client (this one included) as the 'nick' SSE event.
+  sheetNick.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (sheetKey === null) return;
+    const done = (ok) => {
+      nickSave.textContent = ok ? '✓' : '✗';
+      clearTimeout(nickSaveTimer);
+      nickSaveTimer = setTimeout(() => { nickSave.textContent = 'Save'; }, 1500);
+    };
+    fetch('/nick?t=' + encodeURIComponent(token), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: sheetKey, nick: nickInput.value }) })
+      .then((res) => { done(res.ok); if (res.ok && nickInput.blur) nickInput.blur(); })
+      .catch(() => done(false));
+  });
+  // Registered first (and capture) so the release click of a long-press that
+  // lands on the just-opened backdrop never reaches the close handler below.
+  sheetBackdrop.addEventListener('click', (e) => { if (pressFired) { pressFired = false; e.stopImmediatePropagation(); } }, true);
   sheetBackdrop.addEventListener('click', (e) => { if (e.target === sheetBackdrop) closeSheet(); });
   // iOS: a touch-drag on the dim area or the sheet header must not scroll
   // anything behind the sheet; only #sheetList itself may pan.
@@ -5187,7 +5438,7 @@ function pageHtml(myName, extraCurses, sayAs) {
     sheetStatsText.textContent = text;
     sheetStatsText.title = text;
   }
-  function openSheet(key) {
+  function openSheet(key, focusNick) {
     // Capture the focus origin only on a real open: a re-open while already
     // showing would otherwise record the sheet's own close button.
     const wasOpen = sheetKey !== null;
@@ -5200,13 +5451,17 @@ function pageHtml(myName, extraCurses, sayAs) {
     sheetKey = key;
     sheetHandle = msgs.length ? copyHandle(msgs[0].platform, msgs[0].login, msgs[0].user) : '';
     sheetCopy.classList.toggle('hidden', sheetHandle === '');
+    nickInput.value = msgs.length && msgs[0].nick ? msgs[0].nick : '';
     renderSheetStats();
     sheetBackdrop.classList.add('show');
     // Scroll-lock + focus (2026-10-12): the feed behind the backdrop must not
     // scroll on iPhone; focus moves into the dialog and is restored on close.
     document.body.classList.add('sheet-open');
     if (!wasOpen) sheetLastFocus = document.activeElement || null;
-    if (sheetClose.focus) sheetClose.focus({ preventScroll: true });
+    // iOS only raises the keyboard for a focus made inside a user gesture, and
+    // the long-press timer is not one: there the field is focused on first tap.
+    if (focusNick && nickInput.focus) nickInput.focus({ preventScroll: true });
+    else if (sheetClose.focus) sheetClose.focus({ preventScroll: true });
   }
   function closeSheet() {
     sheetKey = null;
@@ -5604,6 +5859,20 @@ function pageHtml(myName, extraCurses, sayAs) {
         reportClientError({ message: 'status render failed: ' + (err && err.name === 'SyntaxError' ? clientErrorMessage(err) : err && err.message), stack: err && err.stack });
       }
     });
+    socket.addEventListener('nick', (e) => {
+      if (socket !== es) return;
+      lastActivityTs = lastFrameTs = Date.now();
+      try {
+        const n = JSON.parse(e.data);
+        const key = String(n.key || '');
+        const id = key.slice(3);
+        if (!id) return;
+        msgStore.applyNick(key, n.nick);
+        const sel = (key.startsWith('tw:') ? '[data-login="' : '[data-ytauthor="') + CSS.escape(id) + '"]';
+        document.querySelectorAll('#feed ' + sel + ', #sheetList ' + sel).forEach((row) => relabelRow(row, n.nick));
+        if (sheetKey === key && document.activeElement !== nickInput) nickInput.value = n.nick || '';
+      } catch (err) { reportClientError({ message: clientErrorMessage(err), source: 'sse-nick' }); }
+    });
     // Transient live-only mark (delete/timeout/ban) — see markDeleted in worker.js.
     // Not replayed: rows already carrying msg.deleted arrive pre-marked instead.
     // No-op if the target row scrolled out of the ring / off MAX_ROWS.
@@ -5955,7 +6224,7 @@ function overlayHtml(config, myName, token, extraCurses, sayAs) {
   .msg.no-anim { animation: none; }
   @keyframes ov-enter { from { opacity: 0; } to { opacity: 1; } }
   .badge { opacity: 0.7; margin-right: 4px; font-size: 0.8em; text-transform: uppercase; }
-  .user { font-weight: bold; margin-right: 4px; color: ${config.text}; }
+  .user { font-weight: bold; margin-right: 4px; color: ${config.name}; }
   .user.mod { color: ${config.mod}; }
   .user.paid { color: ${config.gold}; }
   .user.member { color: ${config.sub}; }
@@ -5972,7 +6241,7 @@ function overlayHtml(config, myName, token, extraCurses, sayAs) {
   .msg.raid { color: #c58fff; }
   .msg.redeem { color: #4fd1c5; }
   .msg.info { opacity: 0.7; font-style: italic; }
-  .msg.points-gigantify, .msg.reward-gift { opacity: 0.7; font-style: italic; }
+  .msg.reward-gift { opacity: 0.7; font-style: italic; }
   /* Fixed strip along the right edge, independent of #feed's own layout —
      particles must be able to rise past the top of the viewport regardless
      of how many chat rows are currently stacked. pointer-events:none so it
@@ -5990,6 +6259,7 @@ function overlayHtml(config, myName, token, extraCurses, sayAs) {
 'use strict';
 const TOKEN = ${jsonForScript(token || '')};
 const MY_NAME = ${jsonForScript(myName)};
+const BUILD_VERSION = ${jsonForScript(RELEASE_VERSION)};
 const CONFIG = ${jsonForScript(config)};
 const EMIT_TTL_MS = ${EMIT_TTL_MS};
 const TTS_LABELS = ${jsonForScript(TTS_LABELS)};
@@ -6010,6 +6280,7 @@ ${mergeAnnotations}
 ${appendWithMention}
 ${renderText}
 ${buildRow}
+${relabelRow}
 ${reactionSpawnUnits}
 ${spawnReactionParticle}
 ${cleanSpokenName}
@@ -6032,6 +6303,8 @@ ${markMatchesQueueItem}
 ${shouldSendClientError}
 ${clientErrorMessage}
 ${reconnectBackoffMs}
+${versionMismatch}
+${overlayReloadDue}
 ${shouldForceYtReconnect}
 
 // ── Speak-once ledger — SEPARATE key from the PWA's 'multichat-spoken'
@@ -6260,6 +6533,42 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(connect, delay);
 }
 
+// Version check: a deploy must reach OBS without anyone refreshing the browser
+// source. Runs on every SSE open (a deploy cycles the hub, which drops and
+// reopens the stream) and on a slow timer for the case where the hub keeps
+// running old code for a while. Never reloads while TTS is speaking or queued,
+// and at most once per OV_RELOAD_MIN_GAP_MS so a bad rollout cannot loop.
+const OV_RELOAD_KEY = 'multichat-ov-reload-at';
+const OV_RELOAD_MIN_GAP_MS = 60000;
+const OV_VERSION_POLL_MS = 5 * 60000;
+let versionCheckBusy = false;
+function checkVersion() {
+  if (versionCheckBusy) return;
+  versionCheckBusy = true;
+  fetch('/api/version', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (!data) return;
+      let lastReloadAt = 0;
+      try { lastReloadAt = Number(localStorage.getItem(OV_RELOAD_KEY)) || 0; } catch {}
+      const due = overlayReloadDue({
+        clientVersion: BUILD_VERSION,
+        serverVersion: data.releaseVersion,
+        lastReloadAt,
+        now: Date.now(),
+        minGapMs: OV_RELOAD_MIN_GAP_MS,
+        busy: ttsPlaying || ttsQueue.length > 0,
+      });
+      if (!due) return;
+      try { localStorage.setItem(OV_RELOAD_KEY, String(Date.now())); } catch {}
+      persistOverlaySpoken(); // keep the speak-once ledger across the reload
+      location.reload();
+    })
+    .catch(() => {})
+    .finally(() => { versionCheckBusy = false; });
+}
+setInterval(checkVersion, OV_VERSION_POLL_MS);
+
 // ── YT-chip forced reconnect — same rule as the PWA (shouldForceYtReconnect,
 // lib.js): a moved/restarted DO leaves this stream pinned to the old instance
 // (Twitch flows, YT dead). The overlay has no stale watchdog, so this 15 s
@@ -6295,11 +6604,22 @@ function connect() {
   const url = '/events?t=' + encodeURIComponent(TOKEN) + (lastMsgId ? '&lastEventId=' + lastMsgId : '');
   const socket = new EventSource(url);
   es = socket;
-  socket.onopen = () => { if (socket === es) reconnectAttempt = 0; };
+  socket.onopen = () => { if (socket === es) { reconnectAttempt = 0; checkVersion(); } };
   socket.onmessage = (e) => {
     if (socket !== es) return;
     try { handleMsg(JSON.parse(e.data)); } catch (err) { beaconError(err, 'overlay-onmessage'); }
   };
+  socket.addEventListener('nick', (e) => {
+    if (socket !== es) return;
+    try {
+      const n = JSON.parse(e.data);
+      const key = String(n.key || '');
+      const id = key.slice(3);
+      if (!id) return;
+      const sel = (key.startsWith('tw:') ? '[data-login="' : '[data-ytauthor="') + CSS.escape(id) + '"]';
+      document.querySelectorAll(sel).forEach((row) => relabelRow(row, n.nick));
+    } catch {}
+  });
   // Mirrors the PWA's own mark listener field-for-field (worker.js) — plus
   // dropping any queued/currently-playing utterance whose row this
   // identifies ("deleted must mean unspoken", including mid-playback).
@@ -6477,7 +6797,9 @@ function renderPreview() {
     if (row) {
       row.style.background = config.bg;
       row.style.textShadow = config.outline === 'on' ? '0 0 3px #000, 0 0 3px #000, 1px 1px 2px #000' : 'none';
+      if (row.querySelector('.user')) row.querySelector('.user').style.color = config.name;
       if (row.querySelector('.user.mod')) row.querySelector('.user.mod').style.color = config.mod;
+      if (row.querySelector('.user.member')) row.querySelector('.user.member').style.color = config.sub;
       if (row.querySelector('.user.paid')) row.querySelector('.user.paid').style.color = config.gold;
       const amt = row.querySelector('.amount');
       if (amt) amt.style.color = config.gold;

@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+// Archived 2026-11-28: hand-run investigation tool, not run by anything.
+// Kept for reference only.
 // Standalone reaction-fountain probe — checks whether a given live video's
 // get_live_chat responses carry frameworkUpdates.entityBatchUpdate.mutations[]
 // .payload.emojiFountainDataEntity, without needing a broadcast of our own or
 // running the full poller. No deps beyond Node's built-in fetch (Node >=18).
 //
-// Usage: node tools/yt-reactions-probe.mjs <videoId> [pollCount]
+// Usage: node tools/archive/yt-reactions-probe.mjs <videoId> [pollCount]
 //
 // Deliberately independent of youtube-chat/patches/ — this hits YouTube's
 // innertube endpoints directly so it still works if the patched library ever
@@ -15,7 +17,7 @@ const pollCount = Number.parseInt(process.argv[3], 10) || 5;
 const POLL_INTERVAL_MS = 5_000;
 
 if (!videoId) {
-  console.error('usage: node tools/yt-reactions-probe.mjs <videoId> [pollCount]');
+  console.error('usage: node tools/archive/yt-reactions-probe.mjs <videoId> [pollCount]');
   process.exit(1);
 }
 

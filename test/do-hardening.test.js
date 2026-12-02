@@ -169,7 +169,6 @@ describe('rewardgift renders as its own plain gray row — no ledger/buzz/TTS, N
     expect(hub.ring[0].kind).toBeUndefined();
     expect(hub.ring[0].sys).toBeUndefined();
     expect(hub.ring[0].amount).toBeUndefined();
-    expect(hub.ring[0].pointsGigantify).toBeUndefined();
     expect(hub.ring[0].emote).toBeUndefined(); // no singular gigantify-sized field
     expect(logEvents(logSpy, 'financial')).toEqual([]); // no kind -> FINANCIAL_KINDS gate never fires
     logSpy.mockRestore();

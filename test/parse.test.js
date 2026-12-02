@@ -443,7 +443,6 @@ describe('parseUsernotice', () => {
     });
     expect(parsed.kind).toBeUndefined();
     expect(parsed.sys).toBeUndefined();
-    expect(parsed.pointsGigantify).toBeUndefined(); // reserved for the real EventSub-correlated feature, see eventsub.test.js
     expect(parsed.emote).toBeUndefined(); // no singular gigantify-sized field — this was never an enlarge event
   });
 

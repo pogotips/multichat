@@ -5,7 +5,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
 import { maskSecrets, describeErr } from '../watchdog.mjs';
-import { fetchYtVideoState, fetchYtCounts } from '../yt-counts.mjs';
+import { fetchYtVideoState } from '../yt-counts.mjs';
 
 const FAKE_KEY = 'AIzaFAKEKEY-abc123_XYZ';
 const FAKE_INGEST = 'fake-ingest-secret-ABC123';
@@ -42,11 +42,6 @@ describe('yt-counts fetch failure log', () => {
     const r = await fetchYtVideoState('v1', FAKE_KEY, { fetchImpl: async () => { throw urlErr(); } });
     expect(r.counts).toBeNull();
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy.mock.calls.flat().join(' ')).not.toContain(FAKE_KEY);
-  });
-  it('fetchYtCounts: same', async () => {
-    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    await fetchYtCounts('v1', FAKE_KEY, { fetchImpl: async () => { throw urlErr(); } });
     expect(spy.mock.calls.flat().join(' ')).not.toContain(FAKE_KEY);
   });
   it('bare key echoed without key= is masked too', async () => {

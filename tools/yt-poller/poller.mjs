@@ -14,30 +14,41 @@
 // than that risks 403/quotaExceeded on an active stream).
 //
 // Env:
-//   YT_CHANNEL_ID             YouTube channel id, e.g. "UCxxxxxxxxxxxxxxxxxxxxxx"
+//   YT_CHANNEL_ID             YouTube channel id, e.g. "UCxxxxxxxxxxxxxxxxxxxxxx", or a
+//                             comma-separated list ("UCaaa...,UCbbb...") — the poller attaches to
+//                             whichever listed channel is live (see rediscovery.mjs selectChannel).
 //   MULTICHAT_URL             Base URL of the multichat worker, e.g. "https://multichat.example.com"
 //   MULTICHAT_INGEST_SECRET   Shared secret (same value as the MULTICHAT_INGEST_SECRET wrangler secret)
 //   YOUTUBE_API_KEY           Optional. Data API key for live-counts (videos.list,
 //                             1 quota unit/poll, only spent while a session is live).
 //                             Absent = counts feature is simply off; chat is unaffected.
+//   WATCHDOG_LIVENESS_GATE    Optional, default on. 'off' reverts the zombie watchdog to the
+//                             fixed 3-minute threshold (see README.md).
 
 import path from 'node:path';
 import { LiveChat } from 'youtube-chat';
 import { normalizeChatItem, takeGlobalEmojiRenderCount } from './normalize.mjs';
 import { classifyYtItem } from './recovery.mjs';
 import {
-  enqueueRetry, drainBatch, isRetryable, RETRY_QUEUE_MAX, SEND_CONCURRENCY, nextAttempt, noteSendStatus,
+  enqueueRetry, drainBatch, drainForShutdown, isRetryable, RETRY_QUEUE_MAX, SEND_CONCURRENCY, nextAttempt, noteSendStatus,
   formatIngestFailureLog, formatIngestErrorLog, isPayloadRejection,
 } from './retry-queue.mjs';
 import {
-  bumpCount, summarizeUnknownRenderers, appendCapture, CAPTURE_DIR, CAPTURE_FILE, CAPTURE_MAX_BYTES, REACTIONS_CAPTURE_FILE,
-  reactionCaptureLine, aggregateReactionBuckets, shouldPostReaction, reactionPostPayload,
+  bumpCount, summarizeUnknownRenderers, appendCapture, CAPTURE_DIR, CAPTURE_FILE, CAPTURE_MAX_BYTES, REACTIONS_CAPTURE_FILE, REDIRECTS_CAPTURE_FILE,
+  reactionCaptureLine, aggregateReactionBuckets, shouldPostReaction, reactionPostPayload, computeBuildId,
 } from './capture.mjs';
+import { classifyRedirectBanner, createBannerIdSet, sendRedirectGuarded } from './redirect.mjs';
 import { createVideoIdTracker, fetchYtVideoState } from './yt-counts.mjs';
-import { probeCurrentLive, createRediscoveryGate, resolveRediscoveryOutcome, formatRediscoveryLog } from './rediscovery.mjs';
+import {
+  probeCurrentLive, startWithTimeout, ATTACH_TIMEOUT_MS, createRediscoveryGate, resolveRediscoveryOutcome, formatRediscoveryLog,
+  parseChannelList, walkChannels, chooseAttach, decideChannelSwitch, formatDiscoveryLog,
+} from './rediscovery.mjs';
 import {
   HEARTBEAT_INTERVAL_MS, REDISCOVERY_GATE_MS, resolveLiveness, selectWatchdogThreshold, watchdogTick, makeGuardedTick, describeErr, maskSecrets,
 } from './watchdog.mjs';
+
+// Which code is running, computed once at boot (logged in poller_boot and poller_heartbeat).
+const BUILD_ID = computeBuildId(import.meta.dirname);
 
 const { YT_CHANNEL_ID, MULTICHAT_URL, MULTICHAT_INGEST_SECRET, YOUTUBE_API_KEY, WATCHDOG_LIVENESS_GATE: WATCHDOG_LIVENESS_GATE_RAW } =
   process.env;
@@ -50,9 +61,27 @@ const { YT_CHANNEL_ID, MULTICHAT_URL, MULTICHAT_INGEST_SECRET, YOUTUBE_API_KEY, 
 // purpose" from "couldn't determine liveness this cycle".
 const WATCHDOG_LIVENESS_GATE = WATCHDOG_LIVENESS_GATE_RAW !== 'off';
 
-if (!YT_CHANNEL_ID || !MULTICHAT_URL || !MULTICHAT_INGEST_SECRET) {
+// Comma-separated list, trimmed/deduped (rediscovery.mjs parseChannelList); a
+// single value is a one-element list and behaves exactly as before.
+const YT_CHANNELS = parseChannelList(YT_CHANNEL_ID);
+
+if (YT_CHANNELS.length === 0 || !MULTICHAT_URL || !MULTICHAT_INGEST_SECRET) {
   console.error('Missing required env: YT_CHANNEL_ID, MULTICHAT_URL, MULTICHAT_INGEST_SECRET');
   process.exit(1);
+}
+{
+  let urlOk = false;
+  try {
+    const u = new URL(MULTICHAT_URL);
+    urlOk = u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    // urlOk stays false
+  }
+  if (!urlOk) {
+    // Never print the value: a malformed URL can still carry credentials.
+    console.error('Invalid MULTICHAT_URL: must be an http(s) URL');
+    process.exit(1);
+  }
 }
 // YOUTUBE_API_KEY is optional: absent means counts simply never populate
 // (chat/heartbeat delivery is unaffected either way).
@@ -120,6 +149,16 @@ let reactionsSeen = 0;
 // there is itself useful signal, not noise.
 let lastReaction = null; // { usec, total, emoji }
 
+// Live-redirect banners (see redirect.mjs). They already arrive as
+// 'unknownAction' items, so detection hangs off that branch below; raw
+// redirect banners (only) also land in their own capped capture file.
+// redirectsSeen counts distinct redirect banners first seen this process
+// (classified or not), cumulative like reactionsSeen. bannerIds is its own
+// bounded set — never classifyYtItem's chat-id cache.
+const REDIRECTS_CAPTURE_PATH = path.join(CAPTURE_DIR, REDIRECTS_CAPTURE_FILE);
+let redirectsSeen = 0;
+const bannerIds = createBannerIdSet();
+
 // Single send path for every non-heartbeat message (live and recovered
 // alike) — this is what kills the cold-boot stampede: without it, a history
 // burst's items each open their own concurrent TLS connection via a bare
@@ -182,6 +221,12 @@ let zeroStreak = 0;                // consecutive ungated heartbeat cycles with 
 // notice a session swap happened underneath it and discard its own result
 // instead of tearing down a session it was never actually measuring.
 let sessionGeneration = 0;
+// The channel the current run() attached to (list order head until a discovery
+// walk picks otherwise). Read by the rediscovery probe to know which channel
+// is "held" and which are the others.
+let currentChannelId = YT_CHANNELS[0];
+// One "no YOUTUBE_API_KEY, liveness unknown" warning per process.
+let warnedNoKeyDiscovery = false;
 // The heartbeat interval and the counts/liveness poll are the same tick —
 // see the setInterval below. Every *_MS/*_CYCLES watchdog constant is
 // derived from HEARTBEAT_INTERVAL_MS (defined in watchdog.mjs, imported
@@ -251,7 +296,13 @@ function randReqId() {
 
 // Single POST attempt, no queue side effects — used as the sendFn drainBatch
 // calls back into, and directly for heartbeats (which never touch the queue).
+// sendOnceResult carries the HTTP status too (null on a network error/timeout)
+// for the one caller that needs it, the yt_redirect guard.
 async function sendOnce(msg, ctx) {
+  return (await sendOnceResult(msg, ctx)).ok;
+}
+
+async function sendOnceResult(msg, ctx) {
   // Heartbeat sends carry their tick's ctx: once that tick is stale (guard
   // released at the ceiling) its late result must not touch the newer cycle's
   // rtt / failure counters or the send-status map. Chat sends (drain loop)
@@ -285,12 +336,12 @@ async function sendOnce(msg, ctx) {
       const body = await res.text().catch((err) => `[body read failed: ${maskErr(err)}]`);
       console.error(maskSecrets(formatIngestFailureLog(res.status, body, attempt), LOG_SECRETS));
     }
-    return res.ok;
+    return { ok: res.ok, status: res.status };
   } catch (err) {
     if (!stale()) { recordRtt(performance.now() - rttStart); noteSendStatus(msg, undefined); }
     console.error(formatIngestErrorLog(maskErr(err), attempt));
     if (msg.type !== 'heartbeat' && !stale()) cycleFailed++;
-    return false;
+    return { ok: false, status: null };
   }
 }
 
@@ -334,7 +385,38 @@ async function post(msg, ctx) {
     return sendOnce(msg, ctx);
   }
   enqueueRetry(retryQueue, msg, RETRY_QUEUE_MAX, () => { cycleEvicted++; });
-  drainLoop(); // fire-and-forget: draining guard makes repeated calls free
+  drainLoop().catch((err) => console.error(`drain loop failed: ${maskErr(err)}`)); // fire-and-forget: draining guard makes repeated calls free
+}
+
+// yt_redirect send path: outside the shared retry queue entirely (see
+// sendRedirectGuarded) — 4xx drops at once, 5xx/network gets at most 3 tries,
+// then drops with a yt_redirect_post_dropped log. Fire-and-forget by design:
+// a rejected redirect loses that one row, never chat.
+function postRedirect(msg) {
+  cyclePosted++;
+  sendRedirectGuarded(msg, sendOnceResult).catch((err) => console.error(`redirect send failed: ${maskErr(err)}`));
+}
+
+// Detect + classify a redirect banner on an unknownAction's raw action and
+// post it. Runs AFTER the generic unknown-renderer capture, independent of
+// whether that write succeeded (its own try/catch at the call site).
+function handleRedirectBanner(raw) {
+  const c = classifyRedirectBanner(raw, videoIdTracker.get());
+  if (!c) return;
+  // A sticky banner re-served after a reconnect is seen once: no second
+  // capture line, no second post. No usable id = nothing to dedupe on.
+  if (c.bannerId && !bannerIds.firstSight(c.bannerId)) return;
+  redirectsSeen++;
+  try {
+    appendCapture(REDIRECTS_CAPTURE_PATH, raw, CAPTURE_MAX_BYTES);
+  } catch (err) {
+    console.error(`redirects capture write failed: ${maskErr(err)}`);
+  }
+  if (!c.dir) {
+    console.log(JSON.stringify({ ev: 'yt_redirect_unclassified', reason: c.reason, bannerId: c.bannerId, ...c.detail }));
+    return;
+  }
+  postRedirect({ type: 'yt_redirect', dir: c.dir, name: c.name, bannerId: c.bannerId });
 }
 
 // "not live yet" — no load to back off from; retry on a short constant cadence.
@@ -344,11 +426,22 @@ function isStreamNotFound(msg) {
 
 // delayMs given → use it verbatim and do NOT grow the exponential backoff (the
 // not-live-yet case). Omitted → normal exponential backoff for real errors.
+let reconnectTimer = null;
 function scheduleReconnect(delayMs) {
   const delay = delayMs != null ? delayMs : backoffMs;
   console.error(`reconnecting in ${delay}ms`);
-  setTimeout(run, delay);
+  if (shuttingDown) return;
+  reconnectTimer = setTimeout(runGuarded, delay);
   if (delayMs == null) backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+}
+
+// run() is the reconnect loop: an unexpected throw must cost one log line and a
+// retry, never an unhandled rejection (Node exits the process on those).
+function runGuarded() {
+  run().catch((err) => {
+    console.error(`run failed: ${maskErr(err)}`);
+    scheduleReconnect();
+  });
 }
 
 // Defensive stringify for errorHistory entries (yt_session_end's lastErrors,
@@ -382,6 +475,40 @@ const MAX_CONSECUTIVE_ERRORS = 8;
 // in the worker's own gap-recovery gate.
 let hasRunBefore = false;
 
+// Multi-channel discovery walk (>1 channel only): one fetchLivePage per
+// channel, liveness per hit, then selectChannel via chooseAttach. Every
+// failure branch lands on list order with all-unknown liveness (the first
+// channel), never on an empty candidate list — so a broken walk degrades to
+// today's single-channel attach. Always logs one yt_discovery line.
+async function discoverChannel() {
+  if (!YOUTUBE_API_KEY && !warnedNoKeyDiscovery) {
+    warnedNoKeyDiscovery = true;
+    console.error('YOUTUBE_API_KEY not set — multi-channel discovery cannot tell live from waiting room; liveness unknown, list order wins');
+  }
+  let candidates;
+  let chosen;
+  let reason;
+  try {
+    candidates = await walkChannels(YT_CHANNELS, {
+      probe: (channelId) => probeCurrentLive(LiveChat, channelId),
+      fetchState: fetchYtVideoState,
+      apiKey: YOUTUBE_API_KEY,
+      onWarn: (msg) => console.error(maskSecrets(msg, LOG_SECRETS)),
+    });
+    ({ chosen, reason } = chooseAttach(candidates));
+  } catch (err) {
+    candidates = YT_CHANNELS.map((channelId) => ({ channelId, videoId: null, liveness: 'unknown' }));
+    chosen = { channelId: YT_CHANNELS[0], videoId: null };
+    reason = `walk_failed: ${maskErr(err)}`;
+  }
+  console.log(maskSecrets(formatDiscoveryLog({
+    candidates,
+    chosen: chosen ? { channelId: chosen.channelId, videoId: chosen.videoId || null } : null,
+    reason,
+  }), LOG_SECRETS));
+  return chosen;
+}
+
 async function run() {
   const isReconnect = hasRunBefore;
   hasRunBefore = true;
@@ -390,7 +517,19 @@ async function run() {
   // from a PRIOR session would otherwise survive into a run() that never
   // actually attaches to anything live.
   videoIdTracker.reset();
-  const liveChat = new LiveChat({ channelId: YT_CHANNEL_ID });
+  let channelId = YT_CHANNELS[0];
+  if (YT_CHANNELS.length > 1) {
+    const chosen = await discoverChannel();
+    if (!chosen) {
+      // Nobody has a live/waiting-room video: same cadence as the single-channel
+      // "Live Stream was not found" path.
+      scheduleReconnect(NOT_FOUND_BACKOFF_MS);
+      return;
+    }
+    channelId = chosen.channelId;
+  }
+  currentChannelId = channelId;
+  const liveChat = new LiveChat({ channelId });
   currentLiveChat = liveChat;
   let consecutiveErrors = 0;
   // Last N error messages that drove consecutiveErrors, surfaced on
@@ -414,7 +553,7 @@ async function run() {
     // the poller had been stuck on for 4 hours — this has now blocked two
     // rounds of investigation. One line per session (not per cycle), so it
     // stays bounded.
-    console.log(JSON.stringify({ ev: 'yt_session_start', videoId: liveId || null }));
+    console.log(JSON.stringify({ ev: 'yt_session_start', videoId: liveId || null, channelId }));
     if (isReconnect) ephemeral = { ...ephemeral, armedAt: Date.now() };
     liveChatSessionActive = true;
     zeroStreak = 0; // clean slate for the new session
@@ -443,6 +582,13 @@ async function run() {
         // Disk full / unwritable dir: telemetry is best-effort, must never
         // take the whole poller down over it.
         console.error(`capture write failed: ${maskErr(err)}`);
+      }
+      if (item.rendererType === 'unknownAction' && item.unknownType === 'addBannerToLiveChatCommand') {
+        try {
+          handleRedirectBanner(item.raw);
+        } catch (err) {
+          console.error(`redirect banner handling failed: ${maskErr(err)}`);
+        }
       }
       return;
     }
@@ -540,18 +686,14 @@ async function run() {
     // resolveLiveness guard (watchdog.mjs) the heartbeat interval uses for
     // this same lastLiveness variable (FIX 2) — a stale sample must only
     // ever read as 'unknown' here too, never a stale positive/negative.
-    const effectiveLivenessAtEnd = resolveLiveness({
-      gateEnabled: WATCHDOG_LIVENESS_GATE,
-      sampleState: lastLiveness.state,
-      sampleAt: lastLiveness.at,
-      now: Date.now(),
-    });
+    const effectiveLivenessAtEnd = currentLiveness();
     const classification = effectiveLivenessAtEnd === 'not_live' ? 'stream_ended'
       : effectiveLivenessAtEnd === 'live' ? 'stall'
       : 'unknown';
     console.log(JSON.stringify({
       ev: 'yt_session_end',
       videoId: endedVideoId,
+      channelId,
       reason: reason || null,
       lastErrors: errorHistory.slice(),
       classification,
@@ -560,11 +702,15 @@ async function run() {
     scheduleReconnect(isStreamNotFound(lastErrorMsg) ? NOT_FOUND_BACKOFF_MS : undefined);
   });
 
-  const started = await liveChat.start().catch((err) => {
-    lastErrorMsg = err?.message ?? String(err);
+  const { started, timedOut, error: startError } = await startWithTimeout(liveChat);
+  if (startError) {
+    lastErrorMsg = startError?.message ?? String(startError);
     console.error(`failed to start: ${maskSecrets(lastErrorMsg, LOG_SECRETS)}`);
-    return false;
-  });
+  } else if (timedOut) {
+    lastErrorMsg = 'attach timed out';
+    console.error(`failed to start: attach timed out after ${ATTACH_TIMEOUT_MS}ms`);
+    if (currentLiveChat === liveChat) currentLiveChat = null;
+  }
 
   if (started) {
     backoffMs = 2000; // reset backoff once we successfully attach
@@ -591,7 +737,7 @@ async function runRediscoveryProbe(liveness) {
   }
   try {
     const generationAtStart = sessionGeneration;
-    const probe = await probeCurrentLive(LiveChat, YT_CHANNEL_ID);
+    const probe = await probeCurrentLive(LiveChat, currentChannelId);
     const probedVideoId = probe.videoId;
     // Every null probe names its reason (2026-10-12): timeout / error_event /
     // start_rejected / empty_live_id (+ detail when the library said why),
@@ -625,9 +771,50 @@ async function runRediscoveryProbe(liveness) {
     console.log(maskSecrets(formatRediscoveryLog(liveness, { changed, probedVideoId: probedVideoId || null, ...why }), LOG_SECRETS));
     if (changed) {
       currentLiveChat?.stop('liveness rediscovery: videoId changed, sustained fetched=0');
+    } else if (YT_CHANNELS.length > 1) {
+      await maybeSwitchChannel(generationAtStart, heldVideoId);
     }
   } finally {
     gate.release();
+  }
+}
+
+// Multi-channel half of the not_live probe: the held video is not live, so
+// look at the OTHER channels and switch if one outranks it (live beats
+// upcoming beats ended). Same teardown as the videoId-changed path — stop()
+// -> 'end' -> scheduleReconnect -> run() -> fresh discovery walk; no gap
+// recovery against the old videoId. Never called while attached-and-live.
+async function maybeSwitchChannel(generationAtStart, heldVideoId) {
+  const heldChannelId = currentChannelId;
+  const others = YT_CHANNELS.filter((c) => c !== heldChannelId);
+  const [otherCandidates, heldState] = await Promise.all([
+    walkChannels(others, {
+      probe: (channelId) => probeCurrentLive(LiveChat, channelId),
+      fetchState: fetchYtVideoState,
+      apiKey: YOUTUBE_API_KEY,
+      onWarn: (msg) => console.error(maskSecrets(msg, LOG_SECRETS)),
+    }),
+    fetchYtVideoState(heldVideoId, YOUTUBE_API_KEY).catch(() => null),
+  ]);
+  // The tick that fired this probe saw the held video as not_live, so an
+  // unanswered lookup counts as 'upcoming' (not live), never 'live'.
+  const heldPhase = heldState && heldState.liveness && heldState.liveness.phase;
+  const current = {
+    channelId: heldChannelId,
+    videoId: heldVideoId,
+    liveness: heldPhase && heldPhase !== 'unknown' && heldPhase !== 'live' ? heldPhase : 'upcoming',
+  };
+  const candidates = [current, ...otherCandidates];
+  const decision = decideChannelSwitch({ current, candidates });
+  console.log(maskSecrets(formatDiscoveryLog({
+    candidates,
+    chosen: decision.chosen ? { channelId: decision.chosen.channelId, videoId: decision.chosen.videoId } : null,
+    reason: decision.action === 'switch' ? 'probe_switch' : decision.reason,
+  }), LOG_SECRETS));
+  // Session may have swapped during the awaits above — never stop a session
+  // the probe wasn't measuring (same guard as resolveRediscoveryOutcome).
+  if (decision.action === 'switch' && generationAtStart === sessionGeneration) {
+    currentLiveChat?.stop('liveness probe: channel switch');
   }
 }
 
@@ -642,8 +829,8 @@ function runWatchdogAndReset(liveness, watchdogThresholdMin) {
     // live-gated (see comment above), so cycleFetched===0 is the normal,
     // permanent state whenever there's no stream at all; ungated, this would
     // force a "reconnect" on a fixed cadence all night, every night, with no
-    // stream up. avoid re-checking every tick on fire — see rediscoveryGate
-    // below for the independent, authoritative spacing guarantee.
+    // stream up. probe spacing on fire is guaranteed independently
+    // by rediscoveryGate (defined above), not by this zeroStreak bookkeeping.
     const tick = watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled: WATCHDOG_LIVENESS_GATE });
     zeroStreak = tick.zeroStreak;
     if (tick.fired) {
@@ -675,15 +862,21 @@ function runWatchdogAndReset(liveness, watchdogThresholdMin) {
   }
 }
 
-// Ceiling release: the hung tick's finally has not run, so run the watchdog
-// here from the last liveness sample (resolveLiveness fails open to 'unknown').
-function watchdogOnCeiling() {
-  const liveness = resolveLiveness({
+// The one liveness read from the last videos.list sample (all four call sites
+// pass these same four fields).
+function currentLiveness() {
+  return resolveLiveness({
     gateEnabled: WATCHDOG_LIVENESS_GATE,
     sampleState: lastLiveness.state,
     sampleAt: lastLiveness.at,
     now: Date.now(),
   });
+}
+
+// Ceiling release: the hung tick's finally has not run, so run the watchdog
+// here from the last liveness sample (resolveLiveness fails open to 'unknown').
+function watchdogOnCeiling() {
+  const liveness = currentLiveness();
   const { min } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness });
   runWatchdogAndReset(liveness, min);
 }
@@ -703,17 +896,12 @@ async function heartbeatTick(ctx) {
   // still runs the watchdog and resets the per-cycle counters (a throw
   // propagates to guardTick afterwards; finally does not swallow it). The
   // try recomputes both from the fresh videos.list sample.
-  let liveness = resolveLiveness({
-    gateEnabled: WATCHDOG_LIVENESS_GATE,
-    sampleState: lastLiveness.state,
-    sampleAt: lastLiveness.at,
-    now: Date.now(),
-  });
+  let liveness = currentLiveness();
   let { min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness });
   try {
     // Change 1: single videos.list call feeds both the topbar counts (below,
     // unchanged output — see ADD 5 in the plan doc) and the watchdog's
-    // liveness gate. Never call fetchYtCounts here too — that would spend a
+    // liveness gate. Never add a second videos.list call here — that would spend a
     // second quota unit for data this call already carries.
     const videoState = await fetchYtVideoState(videoId, YOUTUBE_API_KEY);
     // Stale tick (guard released at the ceiling while this fetch hung): drop
@@ -736,12 +924,7 @@ async function heartbeatTick(ctx) {
     // patient (route to 'unknown'), never hold it off. FIX 3: the kill switch
     // reports its own 'gate_off' value distinct from 'unknown', so heartbeat
     // consumers can tell "off on purpose" from "couldn't classify this cycle".
-    liveness = resolveLiveness({
-      gateEnabled: WATCHDOG_LIVENESS_GATE,
-      sampleState: lastLiveness.state,
-      sampleAt: lastLiveness.at,
-      now: Date.now(),
-    });
+    liveness = currentLiveness();
 
     // selectWatchdogThreshold (watchdog.mjs, BLOCKING round-3 audit): liveness
     // SELECTS a threshold, it never suppresses. not_live gets the cheap
@@ -751,9 +934,12 @@ async function heartbeatTick(ctx) {
     ({ min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness }));
 
     if (ctx.dropIfStale('post')) return;
+    // `status` is the boolean `ok` from sendOnce; the log field keeps the name
+    // `status` because saved log queries use it.
     const status = await post({
       type: 'heartbeat',
       unknownRenderers: { ...unknownRendererCounts },
+      redirectsSeen,
       fetched: cycleFetched,
       lastMessageAgeSec,
       // ADD 4: additive only, no renames — makes the next audit answerable
@@ -770,6 +956,7 @@ async function heartbeatTick(ctx) {
       posted: cyclePosted,
       failed: cycleFailed,
       dropped: cycleDropped,
+      build: BUILD_ID,
       status,
       counts: countsOutcome,
       liveness,
@@ -782,12 +969,13 @@ async function heartbeatTick(ctx) {
       // convention as unknownRendererCounts — a burst is a rare, bursty event;
       // a running total is more useful here than a per-15s-cycle count.
       reactionsSeen,
+      redirectsSeen,
       // LOG-ONLY: `evicted` is deliberately not in the heartbeat POST body above.
       // The wire shape is frozen (the Worker ignores unknown fields, but a
       // version-skew window is not worth one counter).
       evicted: cycleEvicted,
       // Top-10 summary of the cumulative unknownRendererCounts (the full map is
-      // unbounded in code and stays on the heartbeat wire untouched). Log-only: a
+      // capped at 50 keys plus `_other` in bumpCount and stays on the heartbeat wire untouched). Log-only: a
       // Worker-side consumer for the wire field is a separate decision (J10).
       unknownRenderers: summarizeUnknownRenderers(unknownRendererCounts),
     }));
@@ -807,7 +995,24 @@ async function heartbeatTick(ctx) {
 const heartbeatRunner = makeGuardedTick(heartbeatTick, console.log, LOG_SECRETS, { onCeiling: watchdogOnCeiling });
 setInterval(heartbeatRunner, HEARTBEAT_INTERVAL_MS);
 
-process.on('SIGTERM', () => process.exit(0));
-process.on('SIGINT', () => process.exit(0));
+// Bounded drain on shutdown: runs once (a second signal exits at once), stops
+// chat fetching and the pending reconnect, flushes the retry queue for at most
+// SHUTDOWN_DRAIN_MS (Docker's stop grace is 10 s), logs one line, exits 0. The
+// hard timer exits 0 even if the drain itself wedges.
+const SHUTDOWN_DRAIN_MS = 5_000;
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) process.exit(0);
+  shuttingDown = true;
+  setTimeout(() => process.exit(0), SHUTDOWN_DRAIN_MS + 500).unref();
+  clearTimeout(reconnectTimer);
+  try { currentLiveChat?.stop('shutdown'); } catch { /* exiting anyway */ }
+  const { queued, remaining } = await drainForShutdown(retryQueue, sendOnce, { deadlineMs: SHUTDOWN_DRAIN_MS });
+  console.log(JSON.stringify({ ev: 'poller_shutdown', signal, queued, remaining }));
+  process.exit(0);
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
 
-run();
+console.log(JSON.stringify({ ev: 'poller_boot', build: BUILD_ID, node: process.version }));
+runGuarded();

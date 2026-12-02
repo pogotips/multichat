@@ -9,7 +9,7 @@
 //     those functions: re-typed here as the loop in simulate()
 //   - the error-path leave (MAX_CONSECUTIVE_ERRORS, poller.mjs:346 / :486)
 //   - the reconnect delay (poller.mjs:71 / :316) and runRediscoveryProbe
-//     (poller.mjs:555) — probeCurrentLiveId is bypassed, its answer is a
+//     (poller.mjs:555) — probeCurrentLive is bypassed, its answer is a
 //     timeline input
 // Candidate overrides (threshold / rule changes) live only in this file.
 import { createRediscoveryGate, resolveRediscoveryOutcome } from '../../rediscovery.mjs';
@@ -46,6 +46,7 @@ export const SHIPPED = {
   id: 'shipped',
   rediscoveryMin: REDISCOVERY_MIN,
   gateMinSec: REDISCOVERY_GATE_MS / 1000,
+  notLiveAnyFetched: true, // 2026-10-31 waiting-room replay fix
 };
 
 // C1..C6 as test-local overrides of TODAY. C7 (recovery caps) is analysis-only:
@@ -64,7 +65,12 @@ export const CANDIDATES = [
 // function for TODAY, so this cannot silently drift from it.
 export function replicaTick(c, { liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled }) {
   if (!liveChatSessionActive) return { zeroStreak: 0, fired: false, event: null };
-  if (cycleFetched !== 0) return { zeroStreak: 0, fired: false, event: null };
+  // c.notLiveAnyFetched mirrors the shipped watchdog.mjs rule (2026-10-31:
+  // not_live counts toward the rediscovery cadence regardless of fetched).
+  // Baseline/candidate rows keep the pre-fix rule so the audit numbers stay
+  // reproducible.
+  const bypass = c.notLiveAnyFetched && gateEnabled && liveness === 'not_live';
+  if (cycleFetched !== 0 && !bypass) return { zeroStreak: 0, fired: false, event: null };
   const next = zeroStreak + 1;
   const cycles = !gateEnabled
     ? LEGACY_ZOMBIE_WATCHDOG_CYCLES
@@ -76,7 +82,9 @@ export function replicaTick(c, { liveChatSessionActive, zeroStreak, cycleFetched
   return { zeroStreak: next, fired: false, event: null };
 }
 
-const decide = (c, args) => (c.rediscoveryMin === REDISCOVERY_MIN ? realWatchdogTick(args) : replicaTick(c, args));
+// Only the shipped row drives the real tick; C1 keeps the replica so its
+// pre-2026-10-31 audit numbers stay reproducible (parity test pins SHIPPED).
+const decide = (c, args) => (c.id === 'shipped' ? realWatchdogTick(args) : replicaTick(c, args));
 
 // Timeline s: { tickPhaseSec, lastMsgSec, oldNotLiveFromSec, oldChatClosedSec|null,
 //   probeAnswerAt(t) -> id|null, rawLivenessAt?(t), horizonSec }

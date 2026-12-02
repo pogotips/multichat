@@ -1,8 +1,8 @@
 // videoId lifecycle + counts fetch — see yt-counts.mjs. No network in the
-// lifecycle tests (pure state machine); fetchYtCounts tests stub global
+// lifecycle tests (pure state machine); fetchYtVideoState tests stub global
 // fetch, same pattern as the worker's Twitch Helix tests.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { createVideoIdTracker, fetchYtCounts, fetchYtVideoState } from '../yt-counts.mjs';
+import { createVideoIdTracker, fetchYtVideoState } from '../yt-counts.mjs';
 
 describe('createVideoIdTracker', () => {
   it('starts with no id', () => {
@@ -38,21 +38,21 @@ describe('createVideoIdTracker', () => {
   });
 });
 
-describe('fetchYtCounts', () => {
+describe('fetchYtVideoState counts', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
   it('returns null with no apiKey, without attempting a fetch', async () => {
     const fetchImpl = vi.fn();
-    const result = await fetchYtCounts('vid1', undefined, { fetchImpl });
+    const result = (await fetchYtVideoState('vid1', undefined, { fetchImpl })).counts;
     expect(result).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('returns null with no videoId (session not live), without attempting a fetch', async () => {
     const fetchImpl = vi.fn();
-    const result = await fetchYtCounts(null, 'key123', { fetchImpl });
+    const result = (await fetchYtVideoState(null, 'key123', { fetchImpl })).counts;
     expect(result).toBeNull();
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -64,7 +64,7 @@ describe('fetchYtCounts', () => {
         items: [{ liveStreamingDetails: { concurrentViewers: '1234' }, statistics: { likeCount: '567' } }],
       }),
     });
-    const result = await fetchYtCounts('vid1', 'key123', { fetchImpl });
+    const result = (await fetchYtVideoState('vid1', 'key123', { fetchImpl })).counts;
     expect(result).toEqual({ viewers: 1234, likes: 567 });
     const [url] = fetchImpl.mock.calls[0];
     expect(url).toContain('id=vid1');
@@ -77,25 +77,25 @@ describe('fetchYtCounts', () => {
       ok: true,
       json: async () => ({ items: [{ liveStreamingDetails: { concurrentViewers: '42' }, statistics: {} }] }),
     });
-    const result = await fetchYtCounts('vid1', 'key123', { fetchImpl });
+    const result = (await fetchYtVideoState('vid1', 'key123', { fetchImpl })).counts;
     expect(result).toEqual({ viewers: 42 });
   });
 
   it('returns null on a non-ok response', async () => {
     const fetchImpl = vi.fn().mockResolvedValue({ ok: false, status: 403 });
-    const result = await fetchYtCounts('vid1', 'key123', { fetchImpl });
+    const result = (await fetchYtVideoState('vid1', 'key123', { fetchImpl })).counts;
     expect(result).toBeNull();
   });
 
   it('returns null when items is empty (video not found / not live)', async () => {
     const fetchImpl = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ items: [] }) });
-    const result = await fetchYtCounts('vid1', 'key123', { fetchImpl });
+    const result = (await fetchYtVideoState('vid1', 'key123', { fetchImpl })).counts;
     expect(result).toBeNull();
   });
 
   it('returns null and never throws on a network/timeout error', async () => {
     const fetchImpl = vi.fn().mockRejectedValue(new Error('timeout'));
-    await expect(fetchYtCounts('vid1', 'key123', { fetchImpl })).resolves.toBeNull();
+    await expect(fetchYtVideoState('vid1', 'key123', { fetchImpl }).then((r) => r.counts)).resolves.toBeNull();
   });
 
   // ADD 2 (round-3 audit): standalone, response-shape-independent — the
@@ -108,7 +108,7 @@ describe('fetchYtCounts', () => {
   // the counts-parsing tests around it.
   it('part must request liveStreamingDetails — the watchdog gate depends on it', async () => {
     const fetchImpl = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ items: [] }) });
-    await fetchYtCounts('vid1', 'key123', { fetchImpl });
+    await fetchYtVideoState('vid1', 'key123', { fetchImpl });
     const [url] = fetchImpl.mock.calls[0];
     expect(url).toContain('part=liveStreamingDetails,statistics');
   });

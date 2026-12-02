@@ -6,8 +6,16 @@ export function makeStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
   return {
     async setAlarm() {},
-    async get(key) { return map.has(key) ? map.get(key) : undefined; },
-    async put(key, value) { map.set(key, value); },
+    // Array of keys -> Map of the present keys (real DO storage shape); string key -> value or undefined.
+    async get(key) {
+      if (Array.isArray(key)) return new Map(key.filter((k) => map.has(k)).map((k) => [k, map.get(k)]));
+      return map.has(key) ? map.get(key) : undefined;
+    },
+    // put(key, value), or put({ key: value, ... }) for several keys at once (real DO storage takes both).
+    async put(key, value) {
+      if (key && typeof key === 'object') { for (const [k, v] of Object.entries(key)) map.set(k, v); return; }
+      map.set(key, value);
+    },
     _map: map,
   };
 }

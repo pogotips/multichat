@@ -112,14 +112,17 @@ export function cleanSpokenName(name) {
 // ("@Some_Name-x9k," -> handle "Some_Name-x9k"); trailing punctuation is
 // peeled first and put back after cleanup. A token with nothing but
 // punctuation after the @ is left as typed. Emails (a@b.com), mid-word @ and
-// plain words are untouched. Flat: interpolated into the PWA and the overlay.
-export function cleanSpokenMentions(text, extra) {
+// plain words are untouched. ats (msg.ats, see mentionNicks) maps a
+// lowercased handle to that chatter's nickname, which is then spoken instead.
+// Flat: interpolated into the PWA and the overlay.
+export function cleanSpokenMentions(text, extra, ats) {
   return String(text || '').replace(/(^|\s)@(\S+)/gu, (m, pre, token) => {
     const tail = token.match(/[^\p{L}\p{N}]+$/u);
     const trail = tail ? tail[0] : '';
     const handle = trail ? token.slice(0, token.length - trail.length) : token;
     if (!handle) return m;
-    return pre + spokenNameFor(handle, extra) + trail;
+    const nick = ats ? ats[handle.toLowerCase()] : null;
+    return pre + spokenNameFor(typeof nick === 'string' ? nick : handle, extra) + trail;
   });
 }
 
@@ -258,20 +261,6 @@ export function parseExtraCurses(raw) {
   return out;
 }
 
-// Spoken-output-only mention normalization: strips the '@' off an in-text
-// mention ("hey @Jon thanks" -> "hey Jon thanks") so it reads as the name,
-// not "at Jon". Deliberately narrow -- only an @ immediately preceded by
-// start-of-string or whitespace counts as a mention marker, so an email
-// address embedded in text ("a@b.com") is never touched: its '@' is
-// preceded by a non-whitespace character ('a'), so the pattern doesn't
-// match there at all. Only the '@' itself is consumed (\S matches exactly
-// one character) -- the rest of the mentioned name is untouched literal
-// text, never re-parsed. Called by sanitizeSpokenBody (below) and by the
-// overlay's own utteranceFor (worker.js overlayHtml).
-export function normalizeSpokenMentions(text) {
-  return text.replace(/(^|\s)@(\S)/g, '$1$2');
-}
-
 // ── Overlay spoken-body pipeline ────────────────────────────────────────────
 // Financial-row message bodies, opt-in via the overlay's ttsBody param
 // (default OFF — see OVERLAY_PARAM_SPEC below), never spoken for chat/raid/
@@ -321,12 +310,12 @@ export function collapseRepeatedChars(text) {
 // caller (formatOverlayUtterance) treats '' as "no body" and degrades to
 // exactly formatUtterance's own PWA-equivalent line, never a broken or
 // silent utterance.
-export function sanitizeSpokenBody(text, maxLen = 120, extra, sayAs) {
+export function sanitizeSpokenBody(text, maxLen = 120, extra, sayAs, ats) {
   if (!text) return '';
   let out = stripControlChars(text);
   out = stripUrls(out);
   out = collapseRepeatedChars(out);
-  out = cleanSpokenMentions(out, extra);
+  out = cleanSpokenMentions(out, extra, ats);
   out = applySpokenWordMap(out, sayAs);
   out = out.trim();
   return out.length > maxLen ? out.slice(0, maxLen).trim() : out;
@@ -446,6 +435,73 @@ export function userKeyOf(msg) {
   return null;
 }
 
+// ── Streamer-set nicknames ──────────────────────────────────────────────────
+// A nickname replaces the display name on screen and in speech (PWA and
+// overlay). Stored in the ChatHub DO keyed by userKeyOf's key, stamped onto
+// each message as msg.nick in pushMessage. msg.user stays the real name.
+export const NICK_MAX_LEN = 25;      // code points, same ceiling as a Twitch login
+export const NICK_MAX_ENTRIES = 500; // one storage value; ~90 KB worst case, under the 128 KiB value limit
+export const NICK_STORAGE_KEY = 'nicks';
+
+// Server-side only. Same shape userKeyOf produces, nothing else is storable.
+export function isNickKey(key) {
+  return typeof key === 'string' && /^(?:tw:[a-z0-9_]{1,25}|yt:[A-Za-z0-9_-]{1,64})$/.test(key);
+}
+
+// Server-side only. null = not a string (reject); '' = remove the nickname.
+// Control, format (zero-width, bidi override) and line/paragraph separator
+// characters are dropped so a nickname cannot hide or reorder text.
+export function cleanNick(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.replace(/[^\S\u2028\u2029\ufeff]+/g, ' ').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').replace(/ {2,}/g, ' ').trim();
+  return [...s].slice(0, NICK_MAX_LEN).join('').trim();
+}
+
+// ── Nicknames in @mentions ──────────────────────────────────────────────────
+// "@handle" in a message body is shown and spoken as "@nickname". The DO
+// keeps the name each nicknamed chatter is mentioned by (key -> atHandle
+// form, persisted under NICK_NAMES_STORAGE_KEY; a Twitch login needs no
+// entry) and stamps msg.ats = { '<handle, lowercased>': '<nickname>' } on a
+// message that mentions one. Clients only read msg.ats.
+// ponytail: one whitespace-free token per mention, so a YouTube display name
+// with a space ("@John Smith") never matches; and a row already on screen
+// keeps its old mention text until reload. Wrap mentions in a span and
+// relabel from the 'nick' event if that starts to matter.
+export const NICK_NAMES_STORAGE_KEY = 'nickNames';
+
+// Server-side only. A name as a mention token would carry it: no leading @,
+// no trailing punctuation (the same peel the clients apply to a token),
+// lowercased, capped.
+export function atHandle(name) {
+  const s = String(name || '').replace(/^@+/, '').replace(/[^\p{L}\p{N}]+$/u, '').toLowerCase();
+  return [...s].slice(0, 64).join('');
+}
+
+// Server-side only. lookup(handle) -> nickname or undefined. Returns the
+// msg.ats object, or null when the text mentions no nicknamed chatter.
+export function mentionNicks(text, lookup) {
+  let out = null;
+  for (const m of String(text || '').matchAll(/(?:^|\s)@(\S+)/gu)) {
+    const h = m[1].replace(/[^\p{L}\p{N}]+$/u, '').toLowerCase();
+    const nick = h ? lookup(h) : null;
+    if (typeof nick === 'string' && nick) (out || (out = {}))[h] = nick;
+  }
+  return out;
+}
+
+// Relabel one already-rendered chat row after a live 'nick' event ('' puts
+// the real name back). span.user is one text node "name:" on a plain row and
+// name + tick + ":" on a verified row (see buildRow). Rows without a
+// span.user (sys rows) are left alone. Flat: interpolated into both pages.
+export function relabelRow(row, nick) {
+  const u = row.querySelector ? row.querySelector('span.user') : null;
+  const t = u ? u.firstChild : null;
+  if (!t || t.nodeType !== 3) return;
+  const solo = u.childNodes.length === 1;
+  if (u.dataset.real === undefined) u.dataset.real = solo ? t.nodeValue.slice(0, -1) : t.nodeValue;
+  t.nodeValue = (nick || u.dataset.real) + (solo ? ':' : '');
+}
+
 // Bounded in-memory list of message objects for the PWA name-tap sheet.
 // Fed only by frames that passed the seen-id gate; never rendered in the
 // feed; gone on reload. applyMark mirrors the PWA 'mark' SSE handler's
@@ -470,6 +526,12 @@ export function createMessageStore(cap) {
         } else if (m.login && it.login === m.login) {
           it.deleted = true;
         }
+      }
+    },
+    applyNick(key, nick) {
+      for (const it of items) {
+        if (userKeyOf(it) !== key) continue;
+        if (nick) it.nick = nick; else delete it.nick;
       }
     },
     forKey(key) {
@@ -658,15 +720,15 @@ export function chatSpeakSkipReason(msg, opts) {
 }
 
 export function formatChatUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
-  return spokenSenderName(msg.user || msg.login || '', extra, sayAs) + ', ' + body;
+  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
+  return spokenSenderName(msg.nick || msg.user || msg.login || '', extra, sayAs) + ', ' + body;
 }
 
 // Read-Out-Loud redeem line: same body as formatChatUtterance, but an empty
 // body (emote-only, URL-only) yields '' so nothing is spoken. Flat: PWA.
 export function readoutUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
-  return body ? spokenSenderName(msg.user || msg.login || '', extra, sayAs) + ', ' + body : '';
+  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
+  return body ? spokenSenderName(msg.nick || msg.user || msg.login || '', extra, sayAs) + ', ' + body : '';
 }
 
 // Overlay plain-chat line (tts=all): "<name> says <body>". Same name path and
@@ -674,8 +736,18 @@ export function readoutUtterance(msg, extra, sayAs) {
 // matches PWA speech; no bleep here (the overlay never had one). '' when
 // there is no body. Flat: interpolated into the overlay.
 export function formatOverlayChatUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(cleanSpokenMentions(msg.text || '', extra), sayAs);
-  return body ? spokenSenderName(msg.user, extra, sayAs) + ' says ' + body : '';
+  const body = applySpokenWordMap(cleanSpokenMentions(msg.text || '', extra, msg.ats), sayAs);
+  return body ? spokenSenderName(msg.nick || msg.user, extra, sayAs) + ' says ' + body : '';
+}
+
+// Longest a spoken line may go without an end event before the PWA skips it.
+// Generous on purpose: about twice normal speech rate plus a fixed start-up allowance.
+export const TTS_STALL_BASE_MS = 10_000;
+export const TTS_STALL_PER_CHAR_MS = 150;
+export const TTS_STALL_MAX_MS = 90_000;
+export function ttsStallMs(text) {
+  const len = typeof text === 'string' ? text.length : 0;
+  return Math.min(TTS_STALL_MAX_MS, TTS_STALL_BASE_MS + len * TTS_STALL_PER_CHAR_MS);
 }
 
 // Gold items jump ahead of pending chat (but stay behind earlier gold); over
@@ -929,9 +1001,9 @@ export async function spannedFetch(op, fn) {
 // test/buildrow-parity.test.js's "never touches global document" case.
 
 export const EMOTE_ID_RE = /^[A-Za-z0-9_]+$/;
-// Client-side re-check of the worker's emoji-host allowlist (defense in
-// depth — the worker already blanks disallowed urls at ingest, so this is a
-// belt-and-suspenders check, not the authoritative gate).
+// The single implementation of the YouTube emoji-host allowlist: the worker
+// runs it at ingest (sanitizeYtEmotes blanks disallowed urls) and the client
+// pages re-run it as defense in depth (this function is stringified into them).
 export const ALLOWED_EMOJI_HOST_RE = /(^|\.)(ggpht\.com|googleusercontent\.com|gstatic\.com)$/;
 
 export function isAllowedEmojiUrl(url) {
@@ -943,10 +1015,9 @@ export function isAllowedEmojiUrl(url) {
   }
 }
 
-// Client-side re-check of the worker's giphy-host allowlist — same
-// defense-in-depth relationship to isAllowedGifHost (worker.js) as
-// isAllowedEmojiUrl above has to the YT allowlist: the worker already drops
-// disallowed urls at parse time, this is belt-and-suspenders.
+// The single implementation of the giphy-host allowlist: the worker runs it
+// at parse time (sanitizeGifs drops disallowed urls) and the client pages
+// re-run it as defense in depth (this function is stringified into them).
 export const ALLOWED_GIF_HOST_RE = /^media\d*\.giphy\.com$/;
 
 export function isAllowedGifUrl(url) {
@@ -963,9 +1034,18 @@ export function isAllowedGifUrl(url) {
 // span (white text on red) — only the name is highlighted, not the row.
 // myName === '' (falsy) no-ops, same as the PWA's disabled-highlighting case;
 // buildRow uses this to let opts.mention:false suppress highlighting without
-// a branch of its own.
-export function appendWithMention(container, str, myName, doc) {
+// a branch of its own. ats (msg.ats, see mentionNicks) first swaps each
+// "@handle" of a nicknamed chatter for "@nickname"; typeof guards against
+// inherited keys ("@constructor").
+export function appendWithMention(container, str, myName, doc, ats) {
   if (!str) return;
+  if (ats) {
+    str = str.replace(/(^|\s)@(\S+)/gu, (m, pre, token) => {
+      const h = token.replace(/[^\p{L}\p{N}]+$/u, '');
+      const nick = h ? ats[h.toLowerCase()] : null;
+      return typeof nick === 'string' ? pre + '@' + nick + token.slice(h.length) : m;
+    });
+  }
   if (!myName) { container.append(str); return; }
   const lower = str.toLowerCase();
   let i = 0;
@@ -1098,10 +1178,10 @@ export function mergeAnnotations(emotes, gifs) {
 // data and the first such values to leave textContent — both are validated
 // before they can reach img.src; an invalid id or disallowed-host url falls
 // back to plain text. DOM node building only, never innerHTML.
-export function renderText(container, text, emotes, { myName, doc, gifs, gifsEnabled, gifsAsAlt }) {
+export function renderText(container, text, emotes, { myName, doc, gifs, gifsEnabled, gifsAsAlt, ats }) {
   const merged = mergeAnnotations(emotes, gifs);
   if (!merged.length) {
-    appendWithMention(container, text, myName, doc);
+    appendWithMention(container, text, myName, doc, ats);
     return;
   }
   const cps = [...text];
@@ -1109,7 +1189,7 @@ export function renderText(container, text, emotes, { myName, doc, gifs, gifsEna
   for (const item of merged) {
     const { id, start, end, url, alt, isGif } = item;
     if (start < cursor || start >= cps.length) continue; // out-of-range/overlapping — ignore
-    if (start > cursor) appendWithMention(container, cps.slice(cursor, start).join(''), myName, doc);
+    if (start > cursor) appendWithMention(container, cps.slice(cursor, start).join(''), myName, doc, ats);
     const token = cps.slice(start, Math.min(end + 1, cps.length)).join('');
     if (isGif) {
       renderGifToken(container, token, url, doc, gifsEnabled !== false, gifsAsAlt);
@@ -1133,7 +1213,7 @@ export function renderText(container, text, emotes, { myName, doc, gifs, gifsEna
     }
     cursor = Math.min(end + 1, cps.length);
   }
-  if (cursor < cps.length) appendWithMention(container, cps.slice(cursor).join(''), myName, doc);
+  if (cursor < cps.length) appendWithMention(container, cps.slice(cursor).join(''), myName, doc, ats);
 }
 
 // Builds ONE detached row element from a message — the pure markup half of
@@ -1194,7 +1274,7 @@ export function buildRow(msg, opts) {
     return row;
   }
 
-  row.className = 'msg' + (msg.kind ? ' paid' : '') + (msg.pointsGigantify ? ' points-gigantify' : '') + (msg.rewardGift ? ' reward-gift' : '') + (msg.recovered ? ' recovered' : '') + (msg.deleted ? ' deleted' : '') + (msg.readAloud ? ' readout' : '');
+  row.className = 'msg' + (msg.kind ? ' paid' : '') + (msg.rewardGift ? ' reward-gift' : '') + (msg.recovered ? ' recovered' : '') + (msg.deleted ? ' deleted' : '') + (msg.readAloud ? ' readout' : '');
   if (msg.firstMsg) {
     const glyph = doc.createElement('span');
     glyph.className = 'firstmsg';
@@ -1207,6 +1287,11 @@ export function buildRow(msg, opts) {
   const user = doc.createElement('span');
   const rc = roleClass(msg);
   user.className = 'user' + (rc ? ' ' + rc : '');
+  // Streamer-set nickname replaces the shown name; the real one is kept on
+  // the span so relabelRow can put it back. Rows without a nickname keep
+  // exactly the shape the golden fixture pins.
+  const shown = msg.nick || msg.user;
+  if (msg.nick && user.dataset) user.dataset.real = msg.user;
   if (msg.verified === true) {
     // YouTube verified channel: tick after the name, inside span.user so the
     // overlay (same buildRow) shows it too. Non-verified rows keep the single
@@ -1217,7 +1302,7 @@ export function buildRow(msg, opts) {
     // never rewritten. role/aria-label keep it announced by assistive tech
     // now that there is no text; setAttribute is guarded because the unit
     // tests' fake doc has none (real DOM and the vm driver both do).
-    user.textContent = msg.user;
+    user.textContent = shown;
     const tick = doc.createElement('span');
     tick.className = 'verified';
     tick.title = 'Verified channel';
@@ -1227,10 +1312,10 @@ export function buildRow(msg, opts) {
     }
     user.append(tick, ':');
   } else {
-    user.textContent = msg.user + ':';
+    user.textContent = shown + ':';
   }
   const text = doc.createElement('span');
-  renderText(text, msg.text, msg.emotes, { myName, doc, gifs: msg.gifs, gifsEnabled: opts.gifsEnabled, gifsAsAlt: opts.gifsAsAlt });
+  renderText(text, msg.text, msg.emotes, { myName, doc, gifs: msg.gifs, gifsEnabled: opts.gifsEnabled, gifsAsAlt: opts.gifsAsAlt, ats: msg.ats });
   row.append(badge, user);
   if (msg.amount) {
     const amount = doc.createElement('span');
@@ -1279,3 +1364,8 @@ export function shouldForceYtReconnect(state, cfg) {
   if (state.lastForcedAt != null && state.now - state.lastForcedAt < cfg.capMs) return false;
   return true;
 }
+
+// DO timing constants (moved from worker.js: workerd rejects non-function named exports on the entry module).
+export const WATCHDOG_MS = 60_000;        // recheck socket health while clients attached
+export const IDLE_DISCONNECT_MS = 120_000; // drop IRC ~2 min after last client leaves
+export const SUPERSEDED_ALARM_INTERVALS = 3; // no alarm for this many WATCHDOG_MS intervals while clients are attached (two consecutive heartbeat ticks) = this instance was moved/superseded — see checkSuperseded

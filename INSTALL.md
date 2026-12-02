@@ -131,7 +131,7 @@ wrangler deploy
     -d '{"user":"Alice","text":"hi"}'
   ```
   A row with a red (YouTube) badge should appear in the feed.
-- **Version endpoint:** `GET /api/version` returns `{ releaseVersion }`.
+- **Version endpoint:** `GET /api/version` returns `{ releaseVersion, commit }`. `commit` is present only when the deploy passed a `COMMIT_SHA` var (`wrangler deploy --var COMMIT_SHA:<sha>`).
 
 ---
 
@@ -172,9 +172,9 @@ cd tools/yt-poller
 docker compose up -d
 ```
 
-The image is `node:20-alpine`; `npm install` runs `patch-package` automatically to apply the `youtube-chat` patch (see the README — never skip the install step or membership events are silently lost). `restart: unless-stopped` gives you the crash-restart loop the poller expects.
+The image is `node:24-alpine`; `npm install` runs `patch-package` automatically to apply the `youtube-chat` patch (see the README — never skip the install step or membership events are silently lost). `restart: unless-stopped` gives you the crash-restart loop the poller expects.
 
-Prefer no Docker? `cd tools/yt-poller && npm install && npm start` with the env vars set works on any Node 20+ host.
+Prefer no Docker? `cd tools/yt-poller && npm install && npm start` with the env vars set works on any Node 24+ host.
 
 ### Verify it's posting
 

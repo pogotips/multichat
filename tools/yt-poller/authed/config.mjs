@@ -12,6 +12,9 @@ export const DEFAULT_POLL_SECONDS = 120;
 export function resolveDifftestConfig(env = {}) {
   const channelId = env.YT_CHANNEL_ID || null;
   const pollSeconds = env.POLL_SECONDS ? Number(env.POLL_SECONDS) : DEFAULT_POLL_SECONDS;
+  if (!Number.isFinite(pollSeconds) || pollSeconds <= 0) {
+    throw new Error(`POLL_SECONDS must be a positive number, got: ${env.POLL_SECONDS}`);
+  }
   const outDir = env.OUT_DIR || null;
 
   const cookieFile = env.YT_COOKIE_FILE || null;

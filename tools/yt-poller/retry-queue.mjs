@@ -12,8 +12,10 @@ export const SEND_CONCURRENCY = 4;
 // out real messages in a bounded queue. yt_reactions status pushes are the
 // same shape of thing — a live snapshot superseded within seconds by the
 // next poll — so a stale retry would just crowd the queue for no benefit.
+// yt_redirect has its own bounded send path (redirect.mjs sendRedirectGuarded)
+// so a Worker that rejects it can never head-of-line block chat here.
 export function isRetryable(msg) {
-  return Boolean(msg) && msg.type !== 'heartbeat' && msg.type !== 'yt_reactions';
+  return Boolean(msg) && msg.type !== 'heartbeat' && msg.type !== 'yt_reactions' && msg.type !== 'yt_redirect';
 }
 
 // onEvict (optional): called once per item shifted off the front to honor
@@ -96,6 +98,27 @@ export async function drainBatch(queue, sendFn, concurrency = SEND_CONCURRENCY, 
   return { attempted: results.length, sent: results.filter((r) => r.ok).length, dropped };
 }
 
+// Bounded flush for process shutdown: drains the queue with drainBatch (which
+// claims items off the front, so an item the live drain loop already has in
+// flight is never sent twice) until it is empty, a batch fails (a retry in the
+// same second would just fail again), or deadlineMs passes, whichever is first.
+// Resolves at the deadline even if a send hangs. Empty queue returns at once.
+export async function drainForShutdown(queue, sendFn, { deadlineMs = 5000, concurrency = SEND_CONCURRENCY, maxSize = RETRY_QUEUE_MAX } = {}) {
+  const queued = queue.length;
+  if (queued === 0) return { queued: 0, remaining: 0 };
+  let timer;
+  const deadline = new Promise((resolve) => { timer = setTimeout(resolve, deadlineMs); });
+  const work = (async () => {
+    while (queue.length > 0) {
+      const r = await drainBatch(queue, sendFn, concurrency, maxSize);
+      if (r.attempted === 0 || r.sent + r.dropped < r.attempted) break;
+    }
+  })().catch(() => {});
+  await Promise.race([work, deadline]);
+  clearTimeout(timer);
+  return { queued, remaining: queue.length };
+}
+
 // Per-attempt counter for ingest send logs (Phase 6 gap: no retry-number
 // field existed anywhere in the send path). A WeakMap keyed by message
 // identity — not a property stamped on msg itself — so the count never
@@ -118,8 +141,8 @@ export function nextAttempt(msg) {
 // observed" — the counter (nextAttempt above) already existed and was
 // already wired into both log lines, but nothing pinned the actual log
 // string shape, so a live stream was the only way anyone would ever have
-// noticed if it silently stopped appearing. These two functions + the tests
-// below close that gap without needing live traffic.
+// noticed if it silently stopped appearing. These two functions + the tests in
+// test/retry-queue.test.mjs close that gap without needing live traffic.
 export function formatIngestFailureLog(status, bodyText, attempt) {
   return `ingest failed: ${status} ${bodyText} attempt=${attempt}`;
 }

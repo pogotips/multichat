@@ -121,6 +121,24 @@ describe('POST /tts — text hardening reaches env.AI.run', () => {
     }), env, {});
     expect(res.status).toBe(400);
   });
+
+  it('/overlay/admin with an invalid JSON body gets the DO JSON 400, not a plain-text edge error', async () => {
+    const env = makeTtsEnv();
+    const res = await worker.fetch(new Request(`https://x/overlay/admin?t=${OVERLAY_SECRET}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{not json',
+    }), env, {});
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ ok: false, reason: 'bad_request' });
+  });
+
+  it('/overlay/admin with an oversized body is a 413', async () => {
+    const env = makeTtsEnv();
+    const res = await worker.fetch(new Request(`https://x/overlay/admin?t=${OVERLAY_SECRET}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ op: 'tts_kill', on: true, pad: 'x'.repeat(1024) }),
+    }), env, {});
+    expect(res.status).toBe(413);
+  });
 });
 
 describe('POST /tts — DO-side gates (kill switch, minute ceiling, daily budget)', () => {

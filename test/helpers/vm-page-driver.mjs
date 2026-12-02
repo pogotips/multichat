@@ -139,6 +139,9 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
   const sentBeacons = [];
   let pendingTimers = [];
   let timerSeq = 0;
+  // Every timeout ever registered (never pruned by clearTimeout), so a test can
+  // fire one that was cleared, like a late timer in a real browser.
+  const timerLog = [];
   // setInterval callbacks are recorded (never auto-fired), same as timers;
   // runIntervals(ms) fires every one registered with that period once.
   const intervals = [];
@@ -157,6 +160,7 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
     EventSource: FakeEventSource,
     navigator: {
       vibrate: vibrateImpl,
+      userAgent: opts.userAgent,
       serviceWorker: undefined,
       onLine: true,
       // Blob body content is read synchronously here (fake Blob, see below)
@@ -174,7 +178,7 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
     // old no-op stubs); runTimers() on the session object fires the pending
     // set once, in registration order, so a test can drive a scheduled
     // reconnect or a trailing throttled write deterministically.
-    setTimeout: (fn, ms) => { pendingTimers.push({ id: ++timerSeq, fn, ms }); return timerSeq; },
+    setTimeout: (fn, ms) => { timerLog.push({ fn, ms }); pendingTimers.push({ id: ++timerSeq, fn, ms }); return timerSeq; },
     clearTimeout: (id) => { pendingTimers = pendingTimers.filter((t) => t.id !== id); },
     requestAnimationFrame: () => 0,
     console,
@@ -231,6 +235,7 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
       return batch.length;
     },
     pendingTimerCount: () => pendingTimers.length,
+    timerLog,
     // Fires each setInterval callback registered with period `ms` once (the
     // page's periodic watchdog/timer ticks); returns how many ran.
     runIntervals: (ms) => {

@@ -150,7 +150,7 @@ describe('poller.mjs heartbeat wiring', () => {
     expect(tryBlock.indexOf("ctx.dropIfStale('state')")).toBeLessThan(tryBlock.indexOf('lastLiveness = videoState.liveness'));
     expect(tryBlock.indexOf("ctx.dropIfStale('post')")).toBeLessThan(tryBlock.indexOf('await post('));
     // fallback liveness is computed before the try so finally always has one
-    expect(body.slice(0, tryAt)).toMatch(/let liveness = resolveLiveness\(/);
+    expect(body.slice(0, tryAt)).toMatch(/let liveness = currentLiveness\(\)/);
     expect(body.slice(0, tryAt)).toMatch(/let \{ min: watchdogThresholdMin \}/);
     // finally does not swallow: no catch clause
     expect(body).not.toMatch(/\} catch\b/);
@@ -183,13 +183,17 @@ describe('poller.mjs heartbeat wiring', () => {
     const start = src.indexOf('function watchdogOnCeiling() {');
     const body = src.slice(start, src.indexOf('\n}\n', start));
     expect(start).toBeGreaterThan(-1);
-    expect(body).toContain('sampleState: lastLiveness.state');
+    expect(body).toContain('currentLiveness()');
+    // the shared helper still reads the last sample through resolveLiveness
+    const helper = src.slice(src.indexOf('function currentLiveness() {'));
+    expect(helper.slice(0, helper.indexOf('\n}\n'))).toContain('sampleState: lastLiveness.state');
     expect(body).toContain('selectWatchdogThreshold(');
     expect(body).toContain('runWatchdogAndReset(liveness, min);');
   });
 
   it('a stale tick\'s late heartbeat send cannot touch rtt / cycleFailed / noteSendStatus', () => {
-    const start = src.indexOf('async function sendOnce(msg, ctx) {');
+    // sendOnce is a thin wrapper over sendOnceResult (which carries the status for the yt_redirect guard); the accounting lives in sendOnceResult.
+    const start = src.indexOf('async function sendOnceResult(msg, ctx) {');
     expect(start).toBeGreaterThan(-1);
     const body = src.slice(start, src.indexOf('\n}\n', start));
     expect(body).toContain('const stale = () => Boolean(ctx && ctx.isStale());');

@@ -49,11 +49,16 @@ export function probeCurrentLive(LiveChatCtor, channelId, { timeoutMs = DEFAULT_
   return new Promise((resolve) => {
     const probe = new LiveChatCtor({ channelId });
     let settled = false;
+    // Declared before finish(): a fake constructor's start() can fire a
+    // listener (and so finish) synchronously, before the assignment below.
+    let startPromise;
     const finish = (videoId, reason, detail) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       probe.removeAllListeners?.();
+      // An unlistened 'error' emit throws; a late one must not crash us.
+      probe.on?.('error', () => {});
       let cleanupError = null;
       try {
         probe.stop('liveness probe: done');
@@ -63,6 +68,13 @@ export function probeCurrentLive(LiveChatCtor, channelId, { timeoutMs = DEFAULT_
         // the result so the caller can log it.
         cleanupError = probeDetail(err) || 'stop_threw';
       }
+      // stop() is a no-op until the library's page fetch resolves (its poll
+      // interval does not exist yet), so on a timeout the probe would start
+      // polling later with nobody holding it. Stop again once start settles.
+      Promise.resolve(startPromise).then(
+        () => { try { probe.stop('liveness probe: done'); } catch {} },
+        () => {},
+      );
       const out = { videoId, reason, cleanupError };
       if (detail) out.detail = detail;
       resolve(out);
@@ -70,19 +82,50 @@ export function probeCurrentLive(LiveChatCtor, channelId, { timeoutMs = DEFAULT_
     const timer = setTimeout(() => finish(null, 'timeout', null), timeoutMs);
     probe.on('start', (liveId) => (liveId ? finish(liveId, null, null) : finish(null, 'empty_live_id', null)));
     probe.on('error', (err) => finish(null, 'error_event', probeDetail(err)));
-    Promise.resolve(probe.start()).catch((err) => finish(null, 'start_rejected', probeDetail(err)));
+    startPromise = Promise.resolve().then(() => probe.start());
+    startPromise.catch((err) => finish(null, 'start_rejected', probeDetail(err)));
   });
 }
 
-// Back-compat shape: just the videoId (string | null). Kept for callers and
-// tests that only care about the id; poller.mjs uses probeCurrentLive so the
-// null reason reaches the yt_rediscovery log.
-export function probeCurrentLiveId(LiveChatCtor, channelId, opts) {
-  return probeCurrentLive(LiveChatCtor, channelId, opts).then((r) => r.videoId);
+export const ATTACH_TIMEOUT_MS = 30_000;
+
+// Neutralise a LiveChat whose start() we stopped waiting for. stop() is a no-op
+// until the library's page fetch resolves, so a late resolve would start a 1 s
+// poll loop nobody holds. Drop our listeners, keep a no-op 'error' listener (an
+// unlistened 'error' emit throws), and stop it once start() settles.
+export function abandonLiveChat(chat, startPromise) {
+  chat.removeAllListeners?.();
+  chat.on?.('error', () => {});
+  Promise.resolve(startPromise).then(
+    () => { try { chat.stop('abandoned: start outlived its timeout'); } catch {} },
+    () => {},
+  );
 }
 
+// start() with a deadline. Resolves { started, timedOut, error } and never rejects.
+export async function startWithTimeout(chat, timeoutMs = ATTACH_TIMEOUT_MS) {
+  const startPromise = Promise.resolve().then(() => chat.start());
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([startPromise, timeout]);
+    if (result === TIMED_OUT) {
+      abandonLiveChat(chat, startPromise);
+      return { started: false, timedOut: true, error: null };
+    }
+    return { started: Boolean(result), timedOut: false, error: null };
+  } catch (error) {
+    return { started: false, timedOut: false, error };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const TIMED_OUT = Symbol('attach timed out');
+
 // LOW-2 fix (Fable review): pure decision step for runRediscoveryProbe's
-// check-then-act in poller.mjs. probeCurrentLiveId above can take up to 8s;
+// check-then-act in poller.mjs. probeCurrentLive above can take up to 8s;
 // if the real session ends and a NEW one starts during that await, a
 // comparison against a pre-await videoId snapshot would be comparing
 // against the WRONG session — and calling stop() on `changed` would tear
@@ -106,7 +149,7 @@ export function resolveRediscoveryOutcome({ generationAtStart, currentGeneration
   return { action: changed ? 'changed' : 'unchanged' };
 }
 
-// Cadence + single-flight gate. `minIntervalMs` is REDISCOVERY_MIN in ms;
+// Cadence + single-flight gate. `minIntervalMs` is REDISCOVERY_GATE_MS (watchdog.mjs);
 // `now` is injectable for tests. tryStart() returns either
 // { allowed: false, reason: 'in_flight' | 'too_soon' } or
 // { allowed: true, release }. The caller MUST call release() once the probe
@@ -143,4 +186,135 @@ export function createRediscoveryGate({ minIntervalMs, now = () => Date.now() })
 // can't claim a reading the watchdog didn't actually have.
 export function formatRediscoveryLog(liveness, fields) {
   return JSON.stringify({ ev: 'yt_rediscovery', liveness, ...fields });
+}
+
+// ---------------------------------------------------------------------------
+// Multi-channel discovery (YT_CHANNEL_ID as a comma-separated list).
+// Everything below is pure or takes its I/O as injected functions, so the
+// ranking, the walk's error isolation and the probe-switch decision are all
+// unit-testable without booting poller.mjs.
+
+// "UCa, UCb,,UCa" -> ['UCa','UCb']: trim, drop empties, dedupe, list order
+// kept. A single value yields a one-element list (today's behavior).
+export function parseChannelList(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw ?? '').split(',')) {
+    const id = part.trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+// live > upcoming > unknown > ended. Unknown outranks ended because an
+// unanswered lookup is not evidence the stream is over.
+export const LIVENESS_RANK = { live: 3, upcoming: 2, unknown: 1, ended: 0 };
+const rankOf = (liveness) => (liveness in LIVENESS_RANK ? LIVENESS_RANK[liveness] : LIVENESS_RANK.unknown);
+
+// candidates: [{ channelId, videoId|null, liveness }] in list order.
+// Returns the best candidate that has a video (first in list order within a
+// rank), or null when none do. `multipleLive` is true when 2+ candidates are
+// live — the caller logs it and (on the probe path) refuses to switch.
+export function selectChannel(candidates) {
+  let best = null;
+  let liveCount = 0;
+  for (const c of candidates || []) {
+    if (!c || !c.videoId) continue;
+    if (c.liveness === 'live') liveCount++;
+    if (!best || rankOf(c.liveness) > rankOf(best.liveness)) best = c;
+  }
+  if (!best) return null;
+  return { channelId: best.channelId, videoId: best.videoId, liveness: best.liveness, multipleLive: liveCount > 1 };
+}
+
+// Walk every channel: one fetchLivePage (via `probe`) each, then one liveness
+// lookup per hit (via `fetchState`). Errors are isolated per channel — a
+// throwing probe or lookup degrades that one candidate (videoId null /
+// liveness 'unknown'), never the walk. Candidates always cover the whole
+// list, in list order. `onWarn(msg)` receives already-describable text; the
+// caller masks secrets.
+//
+// A miss that is not a known "channel is simply not live" shape carries
+// `probe` (the reason) and `detail`, so a failed fetch (2026-12-02
+// HPE_HEADER_OVERFLOW outage) is visible in the log instead of looking like
+// "nobody is live". Behaviour is unchanged; this only adds fields.
+export const NOT_LIVE_DETAIL_PATTERNS = [
+  // youtube-chat dist/parser.js getOptionsFromLivePage: no canonical watch link.
+  /^Live Stream was not found$/,
+  // youtube-chat dist/parser.js getOptionsFromLivePage: `${liveId} is finished live`.
+  /^\S+ is finished live$/,
+];
+
+// Classify a probe result that has no videoId. Unknown counts as failed.
+export function classifyProbeMiss(r) {
+  if (r === null || r === undefined) return 'not_live';
+  if (r.reason === 'empty_live_id') return 'not_live';
+  if ((r.reason === 'error_event' || r.reason === 'start_rejected') && typeof r.detail === 'string') {
+    if (NOT_LIVE_DETAIL_PATTERNS.some((re) => re.test(r.detail))) return 'not_live';
+  }
+  return 'probe_failed';
+}
+
+export async function walkChannels(channelIds, { probe, fetchState, apiKey, onWarn = () => {} }) {
+  return Promise.all(channelIds.map(async (channelId) => {
+    let videoId = null;
+    let miss = null;
+    try {
+      const r = await probe(channelId);
+      videoId = (r && r.videoId) || null;
+      if (!videoId && classifyProbeMiss(r) === 'probe_failed') {
+        miss = { probe: r.reason };
+        if (r.detail) miss.detail = r.detail;
+      }
+    } catch (err) {
+      const msg = err?.message ?? String(err);
+      onWarn(`discovery probe failed for ${channelId}: ${msg}`);
+      miss = { probe: 'threw', detail: String(msg).slice(0, 160) };
+    }
+    if (!videoId) return { channelId, videoId: null, liveness: 'unknown', ...(miss || {}) };
+    let liveness = 'unknown';
+    if (apiKey) {
+      try {
+        const s = await fetchState(videoId, apiKey);
+        const phase = s && s.liveness && s.liveness.phase;
+        if (phase in LIVENESS_RANK) liveness = phase;
+      } catch (err) {
+        onWarn(`discovery liveness failed for ${channelId}: ${err?.message ?? String(err)}`);
+      }
+    }
+    return { channelId, videoId, liveness };
+  }));
+}
+
+const anyProbeFailed = (candidates) => (candidates || []).some((c) => c && c.probe);
+
+// Initial-attach decision for run(): the chosen candidate, or null with a
+// reason. 'none_live' = the walk ran and nobody has a video; 'probe_failed' =
+// nobody has a video and at least one probe failed (so "none" is not proven).
+export function chooseAttach(candidates) {
+  const chosen = selectChannel(candidates);
+  if (!chosen) return { chosen: null, reason: anyProbeFailed(candidates) ? 'probe_failed' : 'none_live' };
+  return { chosen, reason: chosen.multipleLive ? 'multiple_live' : 'ranked' };
+}
+
+// Probe-path decision (attached to a not_live video). `current` is
+// { channelId, videoId, liveness } for the held channel, `candidates` covers
+// the whole list including it. Switch only when the best candidate sits on a
+// DIFFERENT channel, is live/upcoming, and strictly outranks the current
+// one. Two live at once never switches (the operator's call, not ours).
+export function decideChannelSwitch({ current, candidates }) {
+  const chosen = selectChannel(candidates);
+  if (!chosen) return { action: 'stay', reason: anyProbeFailed(candidates) ? 'probe_failed' : 'none_live', chosen: null };
+  if (chosen.multipleLive) return { action: 'stay', reason: 'multiple_live', chosen };
+  if (chosen.channelId === current.channelId) return { action: 'stay', reason: 'current_best', chosen };
+  if (chosen.liveness !== 'live' && chosen.liveness !== 'upcoming') return { action: 'stay', reason: 'no_better', chosen };
+  if (rankOf(chosen.liveness) <= rankOf(current.liveness)) return { action: 'stay', reason: 'no_better', chosen };
+  return { action: 'switch', reason: 'higher_rank', chosen };
+}
+
+export function formatDiscoveryLog(fields) {
+  return JSON.stringify({ ev: 'yt_discovery', ...fields });
 }

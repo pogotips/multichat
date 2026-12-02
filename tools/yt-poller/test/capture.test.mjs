@@ -2,7 +2,10 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { bumpCount, appendCapture, summarizeUnknownRenderers } from '../capture.mjs';
+import {
+  bumpCount, appendCapture, summarizeUnknownRenderers,
+  UNKNOWN_RENDERER_KEYS_MAX, UNKNOWN_RENDERER_KEY_MAX_LEN, UNKNOWN_RENDERER_OVERFLOW_KEY,
+} from '../capture.mjs';
 
 describe('bumpCount', () => {
   it('starts a type at 1', () => {
@@ -15,6 +18,39 @@ describe('bumpCount', () => {
 
   it('leaves other types untouched', () => {
     expect(bumpCount({ foo: 1, bar: 5 }, 'foo')).toEqual({ foo: 2, bar: 5 });
+  });
+});
+
+describe('bumpCount caps', () => {
+  it('routes new keys past the cap to _other, while existing keys keep counting', () => {
+    const counts = {};
+    for (let i = 0; i < UNKNOWN_RENDERER_KEYS_MAX; i++) bumpCount(counts, `type${i}`);
+    expect(Object.keys(counts)).toHaveLength(UNKNOWN_RENDERER_KEYS_MAX);
+    bumpCount(counts, 'brandNew');
+    bumpCount(counts, 'brandNew2');
+    expect(counts[UNKNOWN_RENDERER_OVERFLOW_KEY]).toBe(2);
+    expect(counts.brandNew).toBeUndefined();
+    bumpCount(counts, 'type0');
+    expect(counts.type0).toBe(2);
+    // _other itself is allowed to exist beyond the cap and keeps counting
+    expect(Object.keys(counts)).toHaveLength(UNKNOWN_RENDERER_KEYS_MAX + 1);
+    bumpCount(counts, 'brandNew3');
+    expect(counts[UNKNOWN_RENDERER_OVERFLOW_KEY]).toBe(3);
+  });
+
+  it('coerces non-string types to strings', () => {
+    const counts = {};
+    bumpCount(counts, undefined);
+    bumpCount(counts, 42);
+    expect(counts).toEqual({ undefined: 1, 42: 1 });
+  });
+
+  it('truncates over-long keys so two long names with one prefix share a key', () => {
+    const counts = {};
+    const long = 'x'.repeat(UNKNOWN_RENDERER_KEY_MAX_LEN + 30);
+    bumpCount(counts, long);
+    bumpCount(counts, long + 'y');
+    expect(counts).toEqual({ ['x'.repeat(UNKNOWN_RENDERER_KEY_MAX_LEN)]: 2 });
   });
 });
 
@@ -51,7 +87,7 @@ describe('appendCapture', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('{"n":3}\n');
   });
 
-  it('a failing rotate rename still appends the line and logs one capture_rotate_failed', () => {
+  it('a failing rotate rename drops the line (never grows past the cap) and logs one capture_rotate_failed', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-test-'));
     const file = path.join(dir, 'log.jsonl');
     appendCapture(file, { n: 1 }, 10);
@@ -59,13 +95,26 @@ describe('appendCapture', () => {
     const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(() => { const e = new Error('nope'); e.code = 'EACCES'; throw e; });
     try {
       appendCapture(file, { n: 2 }, 10); // would rotate; rename throws
-      expect(fs.readFileSync(file, 'utf8')).toBe('{"n":1}\n{"n":2}\n');
+      expect(fs.readFileSync(file, 'utf8')).toBe('{"n":1}\n');
       expect(errSpy).toHaveBeenCalledTimes(1);
       expect(String(errSpy.mock.calls[0][0])).toBe('{"ev":"capture_rotate_failed","code":"EACCES"}');
     } finally {
       renameSpy.mockRestore();
       errSpy.mockRestore();
     }
+  });
+
+  it('does not append when rotation fails on a full file', () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capture-test-'));
+    const file = path.join(dir, 'cap.jsonl');
+    fs.writeFileSync(file, 'x'.repeat(50));
+    // A non-empty directory at <file>.1 makes renameSync fail.
+    fs.mkdirSync(file + '.1');
+    fs.writeFileSync(path.join(file + '.1', 'keep'), 'k');
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    appendCapture(file, { a: 1 }, 55);
+    spy.mockRestore();
+    expect(fs.readFileSync(file, 'utf8')).toBe('x'.repeat(50));
   });
 
   it('a second rotation overwrites the previous .1', () => {
@@ -100,5 +149,11 @@ describe('summarizeUnknownRenderers', () => {
     const c = { x: 1 };
     summarizeUnknownRenderers(c);
     expect(c).toEqual({ x: 1 });
+  });
+});
+
+describe('bumpCount: prototype-named types', () => {
+  it("counts a type named 'constructor' from 0", () => {
+    expect(bumpCount({}, 'constructor')).toEqual({ constructor: 1 });
   });
 });

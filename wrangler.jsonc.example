@@ -14,7 +14,7 @@
 			"custom_domain": true
 		}
 	],
-	"compatibility_date": "2026-07-20",
+	"compatibility_date": "2026-11-24",
 	"vars": {
 		"TWITCH_CHANNEL": "YOUR_CHANNEL",
 		// Numeric broadcaster user id for YOUR_CHANNEL — resolved once via a
@@ -55,6 +55,17 @@
 		}
 	],
 	"ai": { "binding": "AI" },
+	// Optional. Per-IP rate limit on the four unauthenticated page and metadata
+	// routes only (GET /, /overlay, /api/version, /manifest.webmanifest). Leave
+	// this out and nothing is rate limited. namespace_id is any integer unique
+	// within your Cloudflare account. The limit is per IP per Cloudflare location.
+	"ratelimits": [
+		{
+			"name": "RATE_LIMITER",
+			"namespace_id": "1010",
+			"simple": { "limit": 120, "period": 60 }
+		}
+	],
 	"migrations": [
 		{
 			"tag": "v1",
