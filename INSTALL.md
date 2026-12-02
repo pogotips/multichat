@@ -73,7 +73,7 @@ The Durable Object (`ChatHub`) and its SQLite migration are declared in `wrangle
 npm install && (cd tools/yt-poller && npm install) && npm test && npm run test:gate
 ```
 
-Expect `1794 passed | 23 skipped` from `npm test` and `2 passed` from `npm run test:gate`, with `wrangler.jsonc` copied from the example (step 1 above); 23 tests skip without the private forbidden-patterns list (`tools/oss-forbidden-patterns.sh`, never published). Without `wrangler.jsonc`, `npm test` fails one suite and `npm run test:gate` fails with a raw parse error instead of a clear message.
+Expect `2032 passed | 23 skipped` from `npm test` and `2 passed` from `npm run test:gate`, with `wrangler.jsonc` copied from the example (step 1 above); 23 tests skip without the private forbidden-patterns list (`tools/oss-forbidden-patterns.sh`, never published). Without `wrangler.jsonc`, `npm test` fails one suite and `npm run test:gate` fails with a raw parse error instead of a clear message.
 
 ### 3. Set secrets
 
