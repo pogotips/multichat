@@ -1,7 +1,7 @@
 // Covers tools/publish-oss.sh's post-sync stale-exclusion check (added
 // 2026-09-19, ~line 136). rsync --delete --exclude-from protects an
 // excluded destination path from deletion the same way it protects
-// $DST/.git — so FASTFOLLOW_BATCH.md, newly added to .oss-exclude, never
+// $DST/.git — so the fast-follow list, newly added to .oss-exclude, never
 // actually left the public repo on its own; it sat tracked and pushed for
 // weeks. This test extracts the real check straight out of publish-oss.sh
 // (never a reimplementation) and proves: (a) a stale tracked file matching
@@ -68,23 +68,23 @@ function runPostSyncCheck(dst, ossExcludeContent) {
 
 describe('publish-oss.sh post-sync stale-exclusion check', () => {
   it('aborts when $DST still tracks a file matching a .oss-exclude exact .md entry (original leak case)', () => {
-    const dst = makeFakeDst(['FASTFOLLOW_BATCH.md', 'README.md']);
-    const result = runPostSyncCheck(dst, 'FASTFOLLOW_BATCH.md\n');
+    const dst = makeFakeDst(['INTERNAL_NOTES.md', 'README.md']);
+    const result = runPostSyncCheck(dst, 'INTERNAL_NOTES.md\n');
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('FASTFOLLOW_BATCH.md');
+    expect(result.stderr).toContain('INTERNAL_NOTES.md');
   });
 
   it('passes once the stale file is removed from $DST git index', () => {
     const dst = makeFakeDst(['README.md']);
-    const result = runPostSyncCheck(dst, 'FASTFOLLOW_BATCH.md\n');
+    const result = runPostSyncCheck(dst, 'INTERNAL_NOTES.md\n');
     expect(result.status).toBe(0);
   });
 
   it('aborts on a stale file matching a wildcard .md glob (e.g. *_AUDIT_*.md), not just exact names', () => {
-    const dst = makeFakeDst(['CAPTURE_AUDIT_2026-08-05.md']);
+    const dst = makeFakeDst(['EXAMPLE_AUDIT_2020-01-01.md']);
     const result = runPostSyncCheck(dst, '*_AUDIT_*.md\n');
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('CAPTURE_AUDIT_2026-08-05.md');
+    expect(result.stderr).toContain('EXAMPLE_AUDIT_2020-01-01.md');
   });
 
   it('ignores a non-.md .oss-exclude entry (e.g. .dev.vars) — this check is scoped to docs only', () => {
@@ -95,7 +95,7 @@ describe('publish-oss.sh post-sync stale-exclusion check', () => {
 
   it('ignores a tracked file that does not match any .oss-exclude .md entry', () => {
     const dst = makeFakeDst(['README.md', 'CHANGELOG.md']);
-    const result = runPostSyncCheck(dst, 'FASTFOLLOW_BATCH.md\n');
+    const result = runPostSyncCheck(dst, 'INTERNAL_NOTES.md\n');
     expect(result.status).toBe(0);
   });
 });

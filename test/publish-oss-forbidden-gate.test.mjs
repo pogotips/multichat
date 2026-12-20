@@ -7,7 +7,7 @@
 // --exclude=publish-oss-forbidden-gate.test.mjs and
 // --exclude=publish-oss-post-sync-check.test.mjs too, for the same reason:
 // this file and test/publish-oss-post-sync-check.test.mjs legitimately write
-// that doc name and FASTFOLLOW_BATCH.md as fixture content and tripped the gate on
+// that doc name and a made-up internal-notes filename as fixture content and tripped the gate on
 // themselves the moment they were added. This test extracts the real
 // grep_args construction straight out of publish-oss.sh — never a
 // reimplementation — and proves: (a) the four named files are now skipped,
@@ -102,7 +102,7 @@ describe.skipIf(!HAS_PATTERNS)('publish-oss.sh FORBIDDEN gate', () => {
     expect(result.status).toBe(0);
   });
 
-  it("test/publish-oss-post-sync-check.test.mjs's real content passes this gate regardless of the exclude (its FASTFOLLOW_BATCH.md fixtures aren't a FORBIDDEN literal — the file needed excluding from oss-filename-leak-check.mjs's gate instead, not this one; the exclude here is defensive)", () => {
+  it("test/publish-oss-post-sync-check.test.mjs's real content passes this gate regardless of the exclude (its internal-notes fixtures aren't a FORBIDDEN literal — the file needed excluding from oss-filename-leak-check.mjs's gate instead, not this one; the exclude here is defensive)", () => {
     const scanRoot = makeTmpDir('publish-oss-gate-');
     const siblingContent = readFileSync(path.join(DIR, 'publish-oss-post-sync-check.test.mjs'), 'utf8');
     writeFileSync(path.join(scanRoot, 'publish-oss-post-sync-check.test.mjs'), siblingContent, 'utf8');

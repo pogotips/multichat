@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Content-scan gate for publish-oss.sh: catches source-code comments that
 // reference an excluded internal doc BY FILENAME (e.g. "see
-// SHIP_REPORT_2026-08-09_combo.md"). .oss-exclude keeps the doc itself out
+// SHIP_REPORT_2020-01-01_example.md"). .oss-exclude keeps the doc itself out
 // of the publish, but a comment naming it by filename still leaks its
 // existence/date into published code — confirmed live 2026-08-18: 3 hits
 // landed via a merged PR before this gate existed, 2 more found once the
@@ -43,6 +43,23 @@ export function derivePatterns(ossExcludeContent) {
   }
   return [...patterns];
 }
+
+// Files this gate never scans: they necessarily contain the literal pattern
+// strings as their own subject matter (glob source, denylist definitions,
+// unit-test fixtures), not real leaks of an excluded doc's existence. The
+// test/tool names must match publish-oss.sh's FORBIDDEN_EXCLUDES --exclude
+// entries exactly (test/oss-filename-leak-check.test.mjs fails on drift);
+// '.oss-exclude' is the one entry only this gate needs.
+export const EXEMPT_FILES = [
+  '.oss-exclude',
+  'publish-oss.sh',
+  'oss-filename-leak-check.mjs',
+  'oss-filename-leak-check.test.mjs',
+  'publish-oss-forbidden-gate.test.mjs',
+  'publish-oss-post-sync-check.test.mjs',
+  'publish-oss-word-forbidden-gate.test.mjs',
+  'publish-oss-e2e.test.mjs',
+];
 
 export function scanDirForPatterns(dir, patterns, { excludeDirs = ['.git', 'node_modules'], excludeFiles = [] } = {}) {
   const hits = [];
@@ -87,20 +104,8 @@ if (isMain) {
     : path.join(root, '..', '.oss-exclude');
   const patterns = derivePatterns(readFileSync(ossExcludePath, 'utf8'));
   const hits = scanDirForPatterns(scanRoot, patterns, {
-    // These necessarily contain the literal pattern strings as their own
-    // subject matter (glob source, denylist definitions, unit-test
-    // fixtures) — not real leaks of an excluded doc's existence. The last
-    // two are the publish-oss.sh gate's own regression tests (2026-09-19),
-    // which legitimately write the backlog doc/fast-follow list as fixture
-    // content to prove those literals still trip the gate elsewhere.
-    excludeFiles: [
-      '.oss-exclude',
-      'publish-oss.sh',
-      'oss-filename-leak-check.mjs',
-      'oss-filename-leak-check.test.mjs',
-      'publish-oss-forbidden-gate.test.mjs',
-      'publish-oss-post-sync-check.test.mjs',
-    ],
+    // See EXEMPT_FILES above (the publish-oss.sh gates' own code and tests).
+    excludeFiles: EXEMPT_FILES,
   });
   if (hits.length) {
     console.error(`abort: internal doc filenames referenced in staged export content (${hits.length} hit(s)):`);

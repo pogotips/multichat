@@ -42,7 +42,7 @@
 
 ### Changed
 - **YouTube emoji allowlist: `gstatic.com` accepted only under `/youtube/img/emojis/`.** `gstatic.com` is a shared Google CDN, so `isAllowedEmojiUrl` (worker ingest and the three client pages) now also checks the path there. `ggpht.com` and `googleusercontent.com` stay host-only. A rejected url degrades to alt text and logs `emoji_host_rejected`. No gstatic emoji url was seen in the 7 days of logs before this ship, so the path rule is unconfirmed against live traffic.
-- **Tests: every page helper is executed from the real bundle (FASTFOLLOW item 7).** `test/bundle-gif-render.test.js` now calls each `PAGE_HELPERS` function inside the vm sandbox and checks its return value; a guard fails when a helper has neither an invocation nor a reasoned skip. The seven bot-fold, feed-banner and nickname helpers were added to `PAGE_HELPERS`.
+- **Tests: every page helper is executed from the real bundle (follow-up item 7).** `test/bundle-gif-render.test.js` now calls each `PAGE_HELPERS` function inside the vm sandbox and checks its return value; a guard fails when a helper has neither an invocation nor a reasoned skip. The seven bot-fold, feed-banner and nickname helpers were added to `PAGE_HELPERS`.
 
 ## [2026.12.12.1]
 
@@ -316,9 +316,9 @@
 ## [2026.09.14.2]
 
 ### Fixed
-- FASTFOLLOW 9: `YT_REACTION_EMOJI_RE` (`src/worker.js`) now requires at least one pictographic base codepoint (`\p{Extended_Pictographic}` or `\p{Regional_Indicator}` — flags carry no Extended_Pictographic) via a lookahead. A key made entirely of joiners/modifiers (ZWJ, VS16, skin-tone modifier, U+20E3 keycap combiner) previously passed the pure alternation; all real single/VS16/skin-tone/ZWJ-family/flag sequences still pass.
-- FASTFOLLOW 10: the `/ingest/yt` heartbeat branch (`handleIngestYt`) is now caller-scoped like the `yt_reactions`/`mod` branches — a non-`poller` caller (e.g. the raidq membership-renewal cron's secret) gets 403 instead of being able to spoof `ytViewers`/`ytLikes` or the YT liveness clock. Plain chat POSTs (the raidq cron's actual lane) are unaffected.
-- FASTFOLLOW 11 (yt-reactions review LOW-1): the poller no longer POSTs a `yt_reactions` payload whose per-emoji map is empty (same-usec growth with an unchanged emoji map, or nonzero buckets whose `reactionsData` YouTube omitted) — `reactionPostPayload` (`tools/yt-poller/capture.mjs`) returns `null` and the poller skips the POST, ending the recurring 400 `bad reactions shape` noise during real bursts. `lastReaction` still advances; `reactionsSeen` keeps counting posted bursts only (review NIT-2: comment added at the increment). Poller-side, rides the next poller deploy.
+- Follow-up item 9: `YT_REACTION_EMOJI_RE` (`src/worker.js`) now requires at least one pictographic base codepoint (`\p{Extended_Pictographic}` or `\p{Regional_Indicator}` — flags carry no Extended_Pictographic) via a lookahead. A key made entirely of joiners/modifiers (ZWJ, VS16, skin-tone modifier, U+20E3 keycap combiner) previously passed the pure alternation; all real single/VS16/skin-tone/ZWJ-family/flag sequences still pass.
+- Follow-up item 10: the `/ingest/yt` heartbeat branch (`handleIngestYt`) is now caller-scoped like the `yt_reactions`/`mod` branches — a non-`poller` caller (e.g. the raidq membership-renewal cron's secret) gets 403 instead of being able to spoof `ytViewers`/`ytLikes` or the YT liveness clock. Plain chat POSTs (the raidq cron's actual lane) are unaffected.
+- Follow-up item 11 (yt-reactions review LOW-1): the poller no longer POSTs a `yt_reactions` payload whose per-emoji map is empty (same-usec growth with an unchanged emoji map, or nonzero buckets whose `reactionsData` YouTube omitted) — `reactionPostPayload` (`tools/yt-poller/capture.mjs`) returns `null` and the poller skips the POST, ending the recurring 400 `bad reactions shape` noise during real bursts. `lastReaction` still advances; `reactionsSeen` keeps counting posted bursts only (review NIT-2: comment added at the increment). Poller-side, rides the next poller deploy.
 
 ## [2026.09.14.1]
 

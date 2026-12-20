@@ -3924,7 +3924,7 @@ export function addToBoundedMap(map, key, value, maxSize) {
 const RECOVERED_EMOTES_MAX = 64;
 // A single Twitch message can't realistically carry many gif entries in
 // practice (docs' own wire format spends a whole message body per gif) —
-// far lower ceiling than emotes. Same truncation shape, closes FASTFOLLOW #7.
+// far lower ceiling than emotes. Same truncation shape, closes follow-up item 7.
 const RECOVERED_GIFS_MAX = 8;
 
 export function filterRecoveredMessages(lines, { cutoffTs, floorTs, seenIds }) {

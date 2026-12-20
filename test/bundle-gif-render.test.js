@@ -322,7 +322,7 @@ describe('transitive check: an interpolated helper must not reference a lib.js/w
   );
 });
 
-// Execution sweep (FASTFOLLOW_BATCH item 7): the two sweeps above are static
+// Execution sweep (follow-up item 7): the two sweeps above are static
 // text. This one CALLS each interpolated helper inside the vm sandbox, from the
 // real dry-run bundle's page script, with plausible arguments, and asserts it
 // does not throw (plus the return value where it is cheap to state). Catches a

@@ -151,7 +151,7 @@ fi
 # --- Post-sync check: rsync --delete --exclude-from protects an excluded
 # path in $DST from deletion the same way it protects $DST/.git below — so a
 # doc that becomes newly excluded never actually leaves $DST on its own.
-# (2026-09-19: FASTFOLLOW_BATCH.md sat tracked and pushed in the public repo
+# (2026-09-19: the fast-follow list sat tracked and pushed in the public repo
 # for weeks after being added to .oss-exclude, because this sync only ever
 # adds/updates, never prunes an excluded destination path.) Abort here so a
 # stale excluded doc forces an explicit `git rm` in $DST before the publish

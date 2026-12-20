@@ -2,18 +2,19 @@
 // gate against internal doc filenames leaking into published code comments
 // (2026-08-18 incident: 3 such references shipped before this gate existed).
 import { describe, it, expect, afterEach } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { derivePatterns, scanDirForPatterns } from '../tools/oss-filename-leak-check.mjs';
+import { derivePatterns, scanDirForPatterns, EXEMPT_FILES } from '../tools/oss-filename-leak-check.mjs';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const CHECK_SCRIPT = path.join(DIR, '..', 'tools', 'oss-filename-leak-check.mjs');
 // Built at runtime: this file is published but exempt from the FORBIDDEN sweep, so the literal must not appear in source.
 const BL = ['BACK', 'LOG.md'].join('');
-const FF = ['FASTFOLLOW_', 'BATCH.md'].join('');
+// Made-up exact-name .oss-exclude entry standing in for the real fast-follow list (a published, gate-exempt file must not name the real doc).
+const FF = 'INTERNAL_NOTES.md';
 
 let tmpDirs = [];
 
@@ -72,7 +73,7 @@ describe('derivePatterns', () => {
 describe('scanDirForPatterns', () => {
   it('finds a pattern referenced inside a source file comment, with file:line', () => {
     const dir = makeTmpDir('oss-leak-scan-');
-    writeFileSync(path.join(dir, 'code.mjs'), '// see SHIP_REPORT_2026-08-09_combo.md for context\nconst x = 1;\n', 'utf8');
+    writeFileSync(path.join(dir, 'code.mjs'), '// see SHIP_REPORT_2020-01-01_example.md for context\nconst x = 1;\n', 'utf8');
     const hits = scanDirForPatterns(dir, ['SHIP_REPORT_']);
     expect(hits).toHaveLength(1);
     expect(hits[0].line).toBe(1);
@@ -113,10 +114,10 @@ describe('CLI (subprocess, real .oss-exclude derivation)', () => {
     const scanRoot = makeTmpDir('oss-leak-cli-');
     const ossExcludeFile = path.join(makeTmpDir('oss-leak-exclude-'), '.oss-exclude');
     writeFileSync(ossExcludeFile, '*_AUDIT_*.md\nSHIP_REPORT_*.md\n', 'utf8');
-    writeFileSync(path.join(scanRoot, 'worker.js'), '// per an internal CAPTURE_AUDIT_2026-08-05 finding\n', 'utf8');
+    writeFileSync(path.join(scanRoot, 'worker.js'), '// per an internal EXAMPLE_AUDIT_2020-01-01 finding\n', 'utf8');
     const result = runCheck(scanRoot, ossExcludeFile);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('CAPTURE_AUDIT_2026-08-05');
+    expect(result.stderr).toContain('EXAMPLE_AUDIT_2020-01-01');
   });
 
   it('exits 0 clean when no pattern appears anywhere in scanned content', () => {
@@ -185,5 +186,19 @@ describe('CLI (subprocess, real .oss-exclude derivation)', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(BL);
     expect(result.stderr).toContain(FF);
+  });
+});
+
+describe('exempt-file lists', () => {
+  // publish-oss.sh's FORBIDDEN_EXCLUDES and this gate's EXEMPT_FILES guard the
+  // same self-referencing files; they drifted once (two test files were only in
+  // the shell list). Fails when either list gains a name the other lacks.
+  it("EXEMPT_FILES names the same files as publish-oss.sh's FORBIDDEN_EXCLUDES (plus .oss-exclude)", () => {
+    const script = path.join(DIR, '..', 'tools', 'publish-oss.sh');
+    const block = execFileSync('sed', ['-n', '/^FORBIDDEN_EXCLUDES=(/,/^)/p', script], { encoding: 'utf8' });
+    const shellFiles = [...block.matchAll(/^\s*--exclude=(\S+)\s*$/gm)].map((m) => m[1]).sort();
+    expect(shellFiles.length).toBeGreaterThan(0);
+    expect(EXEMPT_FILES.filter((f) => f !== '.oss-exclude').sort()).toEqual(shellFiles);
+    expect(EXEMPT_FILES).toContain('.oss-exclude');
   });
 });
