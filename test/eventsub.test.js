@@ -1989,6 +1989,147 @@ describe('ChatHub.createEventSubSubscription: generic 403 diagnosis (diagnoseSco
   });
 });
 
+// ── ChatHub.createEventSubSubscription — scope_not_granted back-off ────────
+describe('ChatHub.ensureEventSubSubscriptions: scope_not_granted create back-off', () => {
+  const origin = 'https://multichat.example.com';
+  const DAY = 24 * 60 * 60_000;
+  const GRANTED = ['channel:read:redemptions', 'channel:read:hype_train', 'channel:read:ads', 'bits:read'];
+  // channel.moderate's diagnosis comes off hasAllModerateScopes, the rest off `scopes`.
+  const scopeResult = (hasAllModerateScopes) => ({ hasBitsRead: true, hasAllEventSubScopes: true, hasAllModerateScopes, scopes: GRANTED, checkedAt: Date.now() });
+
+  // Every list returns no subs, so every pass tries to create every desired sub.
+  // `status(type)` decides each create's HTTP status; posts records created types.
+  function mockTwitch(status, posts) {
+    return vi.fn(async (url, opts = {}) => {
+      const method = opts.method || 'GET';
+      if (String(url).startsWith('https://id.twitch.tv/oauth2/token')) {
+        return new Response(JSON.stringify({ access_token: 'app-token', expires_in: 3600 }), { status: 200 });
+      }
+      if (method === 'GET') return new Response(JSON.stringify({ data: [], pagination: {} }), { status: 200 });
+      const type = JSON.parse(opts.body).type;
+      posts.push(type);
+      return new Response(status(type) === 202 ? JSON.stringify({ data: [{}] }) : '{"error":"Forbidden"}', { status: status(type) });
+    });
+  }
+  const makeHub = (result) => {
+    const hub = makeEventSubHub({ EVENTSUB_SECRET: 's3cret', TWITCH_BROADCASTER_ID: '42' });
+    hub.esScopeCheckResult = result;
+    return hub;
+  };
+  const countOf = (posts, type) => posts.filter((t) => t === type).length;
+  const MOD = 'channel.moderate';
+
+  it('skips a scope_not_granted type for 24h (logging the skip once), still creates the others, then retries after the window', async () => {
+    await withFakeTimers(async () => {
+      const posts = [];
+      const status = (t) => (t === MOD ? 403 : 202);
+      vi.stubGlobal('fetch', mockTwitch(status, posts));
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const hub = makeHub(scopeResult(false));
+
+      await hub.ensureEventSubSubscriptions(origin); // pass 1: real attempt
+      expect(countOf(posts, MOD)).toBe(1);
+      const failed = errSpy.mock.calls.map((c) => JSON.parse(c[0])).filter((e) => e.ev === 'eventsub_create_failed');
+      expect(failed).toHaveLength(1);
+      expect(failed[0]).toMatchObject({ type: MOD, status: 403, diagnosis: 'scope_not_granted' });
+      expect(logEvents(logSpy, 'eventsub_create_skipped')).toHaveLength(0);
+
+      await hub.ensureEventSubSubscriptions(origin); // pass 2: skipped
+      expect(countOf(posts, MOD)).toBe(1);
+      expect(logEvents(logSpy, 'eventsub_create_skipped')).toEqual([{ ev: 'eventsub_create_skipped', type: MOD, reason: 'scope_not_granted' }]);
+      // every other desired type was created again on pass 2 (the mock lists no subs)
+      for (const w of buildDesiredSubs('42').filter((w) => w.type !== MOD)) expect(countOf(posts, w.type)).toBe(2);
+      expect(hub.esAllHealthy).toBe(false);
+
+      await hub.ensureEventSubSubscriptions(origin); // pass 3: skipped, nothing new logged
+      expect(countOf(posts, MOD)).toBe(1);
+      expect(logEvents(logSpy, 'eventsub_create_skipped')).toHaveLength(1);
+      expect(errSpy.mock.calls.map((c) => JSON.parse(c[0])).filter((e) => e.ev === 'eventsub_create_failed')).toHaveLength(1);
+
+      vi.advanceTimersByTime(DAY + 1);
+      await hub.ensureEventSubSubscriptions(origin); // window over: one real attempt again
+      expect(countOf(posts, MOD)).toBe(2);
+      expect(errSpy.mock.calls.map((c) => JSON.parse(c[0])).filter((e) => e.ev === 'eventsub_create_failed')).toHaveLength(2);
+      errSpy.mockRestore();
+      logSpy.mockRestore();
+    });
+  });
+
+  it('a 403 diagnosed not_a_scope_issue is retried every pass (never skipped)', async () => {
+    const posts = [];
+    vi.stubGlobal('fetch', mockTwitch((t) => (t === MOD ? 403 : 202), posts));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const hub = makeHub(scopeResult(true));
+
+    for (let i = 0; i < 3; i++) await hub.ensureEventSubSubscriptions(origin);
+
+    expect(countOf(posts, MOD)).toBe(3);
+    expect(logEvents(logSpy, 'eventsub_create_skipped')).toHaveLength(0);
+    errSpy.mockRestore();
+    logSpy.mockRestore();
+  });
+
+  it('no scope check result available (diagnosis scope_check_unavailable): never skipped', async () => {
+    const posts = [];
+    vi.stubGlobal('fetch', mockTwitch((t) => (t === MOD ? 403 : 202), posts));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const hub = makeHub(null);
+
+    for (let i = 0; i < 3; i++) await hub.ensureEventSubSubscriptions(origin);
+
+    expect(countOf(posts, MOD)).toBe(3);
+    expect(logEvents(logSpy, 'eventsub_create_skipped')).toHaveLength(0);
+    errSpy.mockRestore();
+    logSpy.mockRestore();
+  });
+
+  it('non-403 failures are retried every pass even with a scope-missing result', async () => {
+    const posts = [];
+    vi.stubGlobal('fetch', mockTwitch((t) => (t === MOD ? 500 : 202), posts));
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const hub = makeHub(scopeResult(false));
+
+    for (let i = 0; i < 3; i++) await hub.ensureEventSubSubscriptions(origin);
+
+    expect(countOf(posts, MOD)).toBe(3);
+    expect(logEvents(logSpy, 'eventsub_create_skipped')).toHaveLength(0);
+    errSpy.mockRestore();
+    logSpy.mockRestore();
+  });
+
+  it('a successful create after the window clears the block: a later 403 with scopes present is not skipped', async () => {
+    await withFakeTimers(async () => {
+      const posts = [];
+      let modStatus = 403;
+      vi.stubGlobal('fetch', mockTwitch((t) => (t === MOD ? modStatus : 202), posts));
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const hub = makeHub(scopeResult(false));
+
+      await hub.ensureEventSubSubscriptions(origin); // 403 -> blocked
+      await hub.ensureEventSubSubscriptions(origin); // skipped
+      expect(countOf(posts, MOD)).toBe(1);
+
+      vi.advanceTimersByTime(DAY + 1);
+      modStatus = 202; // broadcaster re-consented
+      await hub.ensureEventSubSubscriptions(origin);
+      expect(countOf(posts, MOD)).toBe(2);
+      expect(hub.esScopeBlockedAt.has(MOD)).toBe(false);
+
+      // Scope result now says missing again, but the block was cleared, so a 403 is a real attempt.
+      modStatus = 403;
+      await hub.ensureEventSubSubscriptions(origin);
+      expect(countOf(posts, MOD)).toBe(3);
+      errSpy.mockRestore();
+      logSpy.mockRestore();
+    });
+  });
+});
+
 // ── ChatHub.esModerateHealthy — persistence + hydration ────────────────────
 // Must survive a DO cold start (eviction between streams, a redeploy) — an
 // in-memory-only flag would default false on every fresh instance while the

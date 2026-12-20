@@ -98,8 +98,8 @@ external renewal cron (optional, renewals) ────────────�
   keeps it healthy while ≥1 client is attached; idle-disconnects
   (`IDLE_DISCONNECT_MS` = 2 min) after the last client leaves.
 - **YouTube has no poller inside the Worker.** `tools/yt-poller/` is a
-  standalone Node script meant to run on an always-on host (the poller host —
-  see `CLAUDE.md`), scraping YouTube's live chat via the
+  standalone Node script meant to run on an always-on host (the poller
+  host), scraping YouTube's live chat via the
   (patched) `youtube-chat` npm package and `POST`ing normalized JSON to
   `/ingest/yt`.
 - **Raid-queue renewal tendril**: an optional external membership-renewal
@@ -132,6 +132,24 @@ external renewal cron (optional, renewals) ────────────�
   - Staleness is computed fresh per broadcast (`countField`, never stored) —
     a stale count keeps its last value and dims client-side rather than
     blanking.
+  - **Offline grey dot**: `buildStatusPayload` also carries
+    `live: { tw, yt }`, each `true | false | null` (null = unknown). `tw` is
+    `twLiveFlag` (a fresh `pollTwitchViewers` success: viewers present = live,
+    0 still live, null = no stream). `yt` is `ytLiveFlag` (needs a poller
+    heartbeat `liveness` string within `YT_COUNTS_STALE_MS`; live while a
+    `'live'` report is within `YT_LIVE_HOLD_MS`, or YouTube chat within
+    `YT_LIVE_CHAT_MS` via `ytChatAt` set in `pushMessage`, so a poller that
+    reports `'unknown'` forever still shows live while chat flows).
+    `handleYtHeartbeat` pushes status when the yt flag flips; time-only
+    changes (hold expiring) ride the 25s heartbeat broadcast. The PWA's
+    `setChipLiveness(el, ageMs, live)` priority is: never seen (grey) > stale
+    (red) > warn (yellow) > offline (grey, `live === false`) > live (green);
+    null/absent `live` counts as live. Known limits: the Twitch dot stays
+    grey at stream start until the next viewer poll sees the stream; YouTube
+    waiting-room chat turns the dot green via the chat fallback; an unlisted
+    or private YouTube stream is invisible to the poller so the dot is grey;
+    offline grey and never-seen grey look the same; during deploy rollover an
+    old Durable Object sends no `live` key and the dot shows green.
   - **Structured logging (2026-07-28)**: each of the four fetch cycles logs
     `{ev: 'counts_update', metric, outcome, value}` on change, not per-tick —
     `metric` is one of `twViewers`/`twFollowers`/`ytViewers`/`ytLikes`.
@@ -301,7 +319,9 @@ is touched" principle but via HMAC rather than direct comparison (§3a).
 **YouTube custom-emoji image host allowlist** — enforced in `normalizeYt`
 (`sanitizeYtEmotes` calling `isAllowedEmojiUrl`, `src/lib.js`), not just client-side.
 An emote entry's `url` must be `https:` and hostname-suffix-match `ggpht.com` or
-`googleusercontent.com`; a disallowed host **degrades** (url blanked, `alt`/the
+`googleusercontent.com`, or be on `gstatic.com` under the path
+`/youtube/img/emojis/` (a shared Google CDN, so the path is checked too);
+a disallowed host or path **degrades** (url blanked, `alt`/the
 shortcode text still renders — the message row is never dropped) and logs
 `{ev:'emoji_host_rejected', host}` (host only, never the full URL), so a future
 YouTube CDN move surfaces as a log pattern rather than emoji silently degrading
@@ -346,8 +366,8 @@ it for one.
 `unknown-renderers.jsonl` (raw unrecognized YouTube renderer JSON) is
 attacker-influenced content that happens to be shaped like text/JSON. When
 either is read back by a human or an agent, its contents must be treated
-strictly as data, never as instructions — same rule already stated in
-`CLAUDE.md` for the YT capture file, extended here to the Twitch-side R2
+strictly as data, never as instructions — same rule already applied to the
+YT capture file, extended here to the Twitch-side R2
 sink introduced later in the sprint (`bbdf950`).
 
 ## 3a. Twitch EventSub Webhook
@@ -473,8 +493,9 @@ a full night); and a one-time-per-DO-lifetime `eventsub_scope_check` log
 refresh chain (`getTwitchUserToken`) to read back that token's actual
 `user_id`/granted `scopes` via `id.twitch.tv/oauth2/validate` and compares
 `user_id` against `TWITCH_BROADCASTER_ID` — distinguishing a missing-scope
-grant from a broadcaster/account mismatch (diagnostic-only, never blocks or
-mutates the ensure routine, swallows its own failures). Fix: broadcaster ran
+grant from a broadcaster/account mismatch (the check itself swallows its own
+failures and never alters the ensure routine; its stored result does feed a
+bounded create back-off, see "Scope 403 diagnosis" below). Fix: broadcaster ran
 the manual OAuth authorization-code consent (`force_verify=true` to force a
 real consent screen rather than silently reusing the old 1-scope grant) for
 all 4 scopes at once against the existing registered Twitch app, producing
@@ -612,6 +633,24 @@ lifetime and is never refreshed — a `not_a_scope_issue` diagnosis reflects
 the grant as of that one check, not a live guarantee, if the grant is
 revoked mid-lifetime.
 
+**Scope 403 back-off.** The `diagnoseScope403` result also gates repeat
+creates. When a real create comes back 403 diagnosed `scope_not_granted`,
+`createEventSubSubscription` records the type in `esScopeBlockedAt`; while
+that entry is younger than `EVENTSUB_SCOPE_RETRY_MS` (24 h) and the type still
+diagnoses `scope_not_granted`, the create is skipped with no fetch and one
+`eventsub_create_skipped` line per type per DO lifetime (the slot stays
+unhealthy exactly as a failed create leaves it, so ensure cadence is
+unchanged). The first failure in each window is still logged in full as
+`eventsub_create_failed` (status, body, diagnosis). The skip is never
+permanent: the scope check is only a proxy, and Twitch decides from the
+broadcaster's grant at create time, which a re-consent can change without a
+DO restart or a new stored token. After 24 h one real attempt runs again; a
+successful or 409 create clears the entry. Any other diagnosis (including
+`scope_check_unavailable`), non-403 failures and network errors are never
+skipped. In-memory only, like the rest of the ensure state. Added 2026-12-12
+after `channel.moderate` logged 126 `scope_not_granted` create errors in two
+days.
+
 **Points-funded gigantify path (removed 2026-11-30).** An earlier version
 subscribed to `channel.channel_points_automatic_reward_redemption.add` v1
 (`reward.type: 'gigantify_an_emote'`) and tagged the matching PRIVMSG
@@ -630,7 +669,7 @@ answers 2xx and does nothing for it (`mapEventToRow` returns `null` for an
 unlisted type), so it is harmless and Twitch will not revoke it for failing
 callbacks. The original entry is in `CHANGELOG.md`.
 
-**Merge-order invariant.** Per the CLAUDE.md "Standing invariants" bullet on
+**Merge-order invariant.** Per the standing rule on
 EventSub scope additions, the broadcaster's single-URL 5-scope re-consent
 must complete and be verified live before this feature's branch merges — else
 this repeats the exact 2026-07-22→2026-07-28 chronic-403 pattern documented
@@ -696,8 +735,8 @@ old v1 `channel:moderate` scope. Checked by `logEventSubScopeCheck`'s
 one-time-per-DO-lifetime diagnostic as `hasBitsRead`/`hasAllEventSubScopes`,
 extended rather than duplicated.
 
-*Merge-order invariant — 13-scope union, single re-consent.* Per CLAUDE.md's
-"Standing invariants" bullet: the broadcaster's one OAuth authorization must
+*Merge-order invariant — 13-scope union, single re-consent.* Per the
+standing rule: the broadcaster's one OAuth authorization must
 request all 13 scopes at once (the existing 5 — `moderator:read:followers`,
 `channel:read:redemptions`, `channel:read:hype_train`, `channel:read:ads`,
 `bits:read` — plus these 8) before this feature's branch merges, verified
@@ -793,7 +832,7 @@ control per `OVERLAY_PARAM_SPEC` entry (`src/lib.js`), and emits the finished
 accepted on any of them. An OBS scene URL leaks through screen shares and
 scene-collection exports far more readily than a phone-bookmarked link, so
 it must be independently rotatable without touching `/events`. `GET
-/overlay` is **unauthenticated** (Jon's call) — it still reads whatever `t`
+/overlay` is **unauthenticated** (the owner's call) — it still reads whatever `t`
 it was given from the query string and embeds it client-side (`overlayHtml`'s
 `TOKEN` constant) purely to forward to `/events`/`/tts` — the page load
 itself carries no chat data, so an unauthenticated request just gets a shell
@@ -803,7 +842,7 @@ with a blank or non-working token, not live chat.
 (2026-08-27, same commit that dropped `/overlay`'s gate): `requireAdminToken`
 and its own `MULTICHAT_ADMIN_SECRET` were removed outright rather than left
 dead. A background security review flagged the open kill switch the same
-day; Jon's call was to restore a gate on `/overlay/admin` specifically, but
+day; the owner's call was to restore a gate on `/overlay/admin` specifically, but
 onto `MULTICHAT_OVERLAY_SECRET` rather than reintroducing a fourth secret —
 one secret is the standing design now, not two. `requireOverlayToken` itself
 was untouched throughout (it never stopped gating `/tts`/`/overlay/config`),
@@ -824,7 +863,7 @@ only, `font` is a 6-entry hardcoded stack enum, `fontSize`/`maxRows`/
 `ttsBody` are fixed enums. `validateOverlayConfig` never lets a raw param
 reach markup or a style block — an invalid value falls back to its default
 plus one `ev: 'overlay_param_reject'` log line, never a 500. `bg` backs each
-row's own background panel (a "text pill over video" look) — `html`/`body`
+row's own background box (a "text pill over video" look) — `html`/`body`
 themselves stay hardcoded transparent regardless of `bg`, that's not
 configurable.
 The `name` colour (chatter names) falls back to `text` when the URL omits it (`handleOverlay`), so scenes built before `name` was wired up keep their look; the builder URL always sets it.
@@ -873,7 +912,7 @@ line is how that gets diagnosed instead.
 **Spoken-body scope (a real feature addition, not just a fix).**
 `formatUtterance` (PWA, frozen — "PWA keeps Web Speech, unchanged") never
 reads `msg.text`; the PWA's TTS has always spoken a templated summary only
-("Jon, cheer, 500 bits"), never the donation message. The overlay's own
+("Sam, cheer, 500 bits"), never the donation message. The overlay's own
 `formatOverlayUtterance` *can* speak a financial row's message body, opt-in
 via `ttsBody` (default **off** — a moderation surface a viewer can pay to
 have spoken aloud gets probed, so the scene operator opts in deliberately,
@@ -933,7 +972,7 @@ would let the two surfaces cross-suppress each other's spoken message ids.
 **The `@` fix applies to both surfaces.** `cleanSpokenName` (`src/lib.js`)
 gains a leading-`@` strip that runs *before* the existing trailing-digit
 strip and the `<2`-char guard, falling back de-`@` → original, never empty
-(`"@Jon_123"` → `"Jon"`, `"@x"` → `"x"`, `"@"` alone stays non-empty).
+(`"@Sam_123"` → `"Sam"`, `"@x"` → `"x"`, `"@"` alone stays non-empty).
 The original `@`-strip-only helper (`/(^|\s)@(\S)/` → `$1$2`) is gone: both
 surfaces use `cleanSpokenMentions` below. Display text is never touched by
 either — spoken output only.
@@ -952,6 +991,28 @@ identically (pinned in `test/tts-say-as.test.js`, which asserts against
 chat under `tts=all`, `formatUtterance`/`sanitizeSpokenBody` for financial rows)
 now uses this path too, including the curse-name check, and receives the
 `MULTICHAT_TTS_EXTRA_CURSES` list the PWA already had.
+
+**Spoken numbers (PWA + overlay).** `cleanSpokenNumbers` runs after URL stripping
+and repeat-collapse and before `cleanSpokenMentions`, in `formatChatUtterance`,
+`readoutUtterance`, `translationUtterance`, `sanitizeSpokenBody` and
+`formatOverlayChatUtterance`. First it removes friend codes: 12 digits, either
+contiguous or three groups of 4 separated by a single space or hyphen, not
+adjacent to another digit and not followed by a fourth same-shape group (a
+16-digit grouped number is left alone); whitespace is then collapsed and trimmed,
+so a code-only message becomes empty. Then it respaces Pokemon GO IV triples so
+the engine reads three numbers rather than a date: three 1-2 digit integers joined
+by the same `/` or `-` (optional whitespace around each), all <= 15 and none
+zero-padded (`01`; a lone `0` is fine), becomes `15 14 13`. Mixed separators, any
+value over 15, zero-padded parts and triples inside a longer chain or number
+(`1/15/15/15`, `115/15/15`, `1.5/2/3`, `15/15/15.5`) are left as typed. It uses a
+captured prefix group instead of regex lookbehind, which old iOS Safari cannot
+parse. `collapseRepeatedChars` never collapses digits (`10000` stays), and PWA chat
+lines now run it too. `formatOverlayChatUtterance` now strips control characters
+and URLs (`stripControlChars`, `stripUrls`) before the number and mention steps.
+Both helpers are interpolated into the pages in `src/worker.js`
+(`cleanSpokenNumbers` on the PWA and the overlay, `collapseRepeatedChars` on the
+PWA); `test/bundle-gif-render.test.js` pins their presence and speaks an IV through
+the executed overlay script.
 
 The word map is the optional wrangler **secret** `MULTICHAT_TTS_SAY_AS` (never a
 `vars` entry, which would shadow it): a JSON object of word to spoken form, read
@@ -997,7 +1058,24 @@ spend endpoint (added 2026-10-12).
   `@cf/meta/llama-3.1-8b-instruct-fp8-fast`. The system prompt treats the
   message as untrusted text to translate, never instructions.
 - **Responses:** always 200 JSON `{ ok, text | same | reason }`; the client maps
-  every reason to a visible label (`translateLabel`).
+  every reason except `same` to a visible label (`translateLabel`).
+- **Tap re-read (client only, 2026-12-02):** `same` (already English) shows no
+  label: `renderTranslation` shows nothing while a request is pending (no
+  "translating" hint; a retried "failed" label is dropped at that point) nor
+  for the `same` verdict, and `requestTranslation` re-reads the row with phone TTS (`speakTapped`). The
+  `same` verdict stays in the cache, so each later tap re-reads with no
+  request. The line is the one spoken live for that row (`tapUtterance`: the
+  `formatUtterance` alert line for a gold row, else `readoutUtterance`'s
+  "name, body"). A non-English row that already shows its translation reads it
+  on the next tap ("name, translation", `translationUtterance`). Muted
+  (`ttsMuted`) taps are silent; translation itself still works. A re-read is
+  not an emission: it never touches `emitFloor` / `spokenIds`, ignores Gold/All
+  mode, the chat age cap and the `chatSpeakSkipReason` skips, and skips a
+  deleted or superseded message. Queue items carry `gold: true` (ahead of
+  queued chat), `manual: true` and a `tapKey`; `tapSpeechBlocked` drops a tap
+  whose line is already speaking or queued, or when the queue already holds
+  `TTS_QUEUE_CAP` gold items, so a tap never evicts a real alert. The speaker
+  button stops a `manual` line without changing the mode.
 - **Logging privacy:** one `ev:'translate'` line per request (ok, reason, ms,
   token counts, neurons) plus `translate_model_error` (model + message). The
   message text, the translation and the prompt are never logged (2026-10-12:
@@ -1484,6 +1562,12 @@ same bytes, so this answers "does the anonymous feed carry it at all".
   ticker that rides alongside a superchat/membership's own `addChatItemAction`)
   is the one known-benign action type still silently dropped, to avoid
   flooding the capture file with a duplicate of data already delivered.
+  The gift pop-up widget (`updateOrAddInteractivityWidgetAction` with
+  `type: INTERACTIVITY_WIDGET_TYPE_GIFT`) is neither counted nor captured
+  because it duplicates the gift message already emitted as a `yt_gift` row;
+  any other widget type still surfaces as unknown. `updateLiveChatPollAction`
+  is counted every time but captured only for the first 5 per poller process
+  (added 2026-12-19 after one poll wrote 8,215 lines and rotated the file).
 - **Mod actions**: `markChatItemAsDeletedAction`/`removeChatItemAction`
   (single-message delete) and `markChatItemsByAuthorAsDeletedAction`
   (author-level removal) are parsed by the patch into control items
@@ -1690,7 +1774,8 @@ same bytes, so this answers "does the anonymous feed carry it at all".
   chosen:{channelId, videoId}|null, reason}`. Every failure branch lands on
   list order with all-`unknown` liveness, never an empty list. A probe miss
   that is not a known "channel is not live" shape (`classifyProbeMiss`)
-  adds `probe` (the probe reason, or `threw`) and `detail` to its candidate,
+  adds `probe` (the probe reason, `threw`, or `unknown` when the result had no
+  reason) and `detail` (capped at 160 chars) to its candidate,
   and when nobody has a video `chooseAttach` / `decideChannelSwitch` report
   `reason: "probe_failed"` instead of `none_live`, so a failed live-page
   fetch no longer looks like "nobody is live". Log-only; no behaviour
@@ -1761,6 +1846,21 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   unaffected, the speaker button still cycles and its mode announcement is
   skipped. Hidden with the speaker button when `speechSynthesis` is missing. The
   overlay has no mute.
+- **Speech unlock (2026-12-18)**: iOS makes sound only for a `speechSynthesis.speak()`
+  call made synchronously inside a real tap on the current page load, so the
+  phone page starts locked (`ttsUnlocked` false) and `speakNext` returns early
+  until the first tap. Lines arriving before that stay queued (`speaking` stays
+  false) and `#tts-unlock` ("Tap to turn on speech") shows, driven by
+  `updateUnlockHint`: visible only while `speechSynthesis` exists, the page is
+  locked and not muted. One capture-phase document click listener calls
+  `unlockSpeech` before any button's own handler, so a first tap on the mode
+  button unlocks and then announces in the same tap. `unlockSpeech` drops held
+  items older than `TTS_HELD_MAX_AGE_MS` (2 minutes; items with no `enqueuedAt`
+  are kept), starts the keepalive, and speaks the queue; with an empty queue (not
+  Android) it speaks a silent warm-up item (`warmup: true`, empty text,
+  `utter.volume = 0`, 1500 ms stall timeout in `speakNext`). A tap on the hint
+  button itself also queues the "speech on" announcement. This replaces the old
+  `unlockTts` hardening A listener, which called `speak()` directly.
 - **TTS read-aloud**: gold alerts (financial rows) are spoken in every
   state. The `#speakToggle` (🔊/📣) switches only whether plain live chat is
   read too: Gold (default, alerts only) or All (alerts plus chat); the choice
@@ -1797,14 +1897,20 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   `speechSynthesis` but no `navigator.vibrate`, so bundling capability into the
   shared boolean would make TTS permanently silent on the exact device this
   targets. `formatUtterance` never reads `msg.text` — raw chat text
-  structurally cannot reach the synthesizer. Pending utterances cap at 3
-  (`enqueueCapped`, drop-oldest). A 10s pause/resume keepalive works around a
+  structurally cannot reach the synthesizer. Pending utterances cap at
+  `TTS_QUEUE_CAP` (5, `enqueueSpeechItem`: gold items jump ahead of chat, and
+  over the cap the oldest chat item is dropped first). A 10s pause/resume keepalive works around a
   Chrome long-utterance auto-pause bug; it restarts on page reload *and* on SSE
   reconnect (`3191b8a`, `4ae441c`). The keepalive is skipped on Android
   (`TTS_IS_ANDROID` in `startKeepalive`) because `pause()` ends the utterance
   there (2026-11-25). `speakNext` holds the utterance in `currentUtter` and
   arms a stall timer (`ttsStallMs`, `src/lib.js`) that skips a line with no
   end event.
+- **Tap re-read** (2026-12-02): tapping a chat row's text on the phone reads
+  the row aloud when it is English (no "already English" label any more), and
+  a second tap on a shown translation reads the translation. Details in §3b-ii.
+  Muted stays silent; the speaker button stops a tap re-read without leaving
+  All mode.
 - **Read-Out-Loud redeem row**: a Twitch PRIVMSG carrying a
   `custom-reward-id` tag has that id parsed as `rewardId` (`parsePrivmsg`).
   `pushMessage` logs `{ev:'custom_reward_seen', rewardId, login}` for every
@@ -1814,18 +1920,18 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   never reaches the ring or the SSE feed. With the secret unset the feature is
   not live and the message is plain chat. `emitCategory` returns `readout` for
   a `readAloud` row: buzzes (the `addRow` pattern) and is spoken once through the same `fireEmission`
-  per-id gate as gold, using `formatChatUtterance` (so the mention, curse and
-  emote rules apply), skipping bot accounts. It renders as a teal `.msg.readout`
+  per-id gate as gold, using `readoutUtterance` (the same mention, curse and
+  emote rules as `formatChatUtterance`, but an emote-only or URL-only body
+  yields `''` and nothing is spoken), skipping bot accounts. It renders as a teal `.msg.readout`
   row and is excluded from the All-mode chat path so it is never spoken twice.
   The overlay does not read `readAloud`. This is a different row from the
   EventSub `sys:'redeem'` row (see the `redeem` entry in the sys table), which
   stays silent.
-- **TTS audio unlock hardening A** (2026.07.20.3): a one-time `click`/`touchstart`
-  listener (`unlockTts`, alongside the wake-lock re-acquire listeners) fires a
-  silent zero-volume utterance inside the first user gesture when the toggle is
-  persisted `on`, then removes itself — so iOS reviving a backgrounded page can
-  no longer leave audio re-gated behind a toggle that already reads on (the
-  §7 caveat this replaces).
+- **TTS audio unlock hardening A** (2026.07.20.3, replaced 2026-12-18): a one-time
+  `click`/`touchstart` listener (`unlockTts`) fired a silent utterance inside the
+  first gesture. Superseded by the speech unlock (see "Speech unlock" above):
+  `unlockSpeech` plus a capture-phase click listener, with the queue held until
+  the first tap.
 - **Toggles and their `localStorage` keys**:
   | Toggle | Key | Values |
   |---|---|---|
@@ -1875,9 +1981,8 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   re-buzz/re-speak (`isEmittable`'s `spokenIds` gate already covers replay,
   live or manual). The indicator settles on the first `message`/`status`
   event off the *new* socket, or a 3s timeout either way. The pull gesture's
-  `touchstart` on `#feed` bubbles to the document-level `unlockTts` listener
-  unchanged (nothing here calls `stopPropagation`), so a pull also serves as
-  the first-gesture iOS audio unlock like any other tap.
+  `touchstart` on `#feed` does not unlock speech (the unlock is a click, see
+  "Speech unlock"); a pull-to-refresh alone leaves the page locked.
 - **Refresh button** (2026.07.30.2, haptics removed 2026-07-31, button removed
   2026-09-22 in favor of pull-to-refresh alone — see the reactions-strip
   changelog entry): a `↻` button in the top-right of `#topbar` was the manual
@@ -1972,6 +2077,47 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
 - **Name/text spacing**: PWA `.user` carries `margin-right: 4px` (as the
   overlay already did) so rows read "name: text" with a visible gap; the row
   text itself is unchanged.
+- **Bot-row fold (phone only, 2026-12-02)**: `#botToggle` (default off,
+  `BOT_FOLD_KEY`, `'on'`/`'off'`) collapses each run of adjacent bot rows in
+  `#feed` into one child, `div.botfold` holding `button.botfold-head` and
+  `div.botfold-body` (rows newest first). The head text is `botFoldLabel`;
+  tapping it toggles `open`. `insertTop` puts a row at the top of the feed
+  and only a fold already at the very top takes it (`isFold`, `newFold`,
+  `foldAdd`), so a non-bot row ends the run. A body keeps at most
+  `BOT_FOLD_BODY_MAX` rows while the count keeps counting. Who folds is
+  `botFoldReason`: exact-name matches of `TTS_BOT_NAMES` (`isListedBotName`)
+  plus chatters marked with `#sheetFold` in the name sheet (`updateSheetFold`;
+  keys from `userKeyOf` in `BOT_FOLD_USERS_KEY`, capped at
+  `BOT_FOLD_USERS_MAX`, read by `parseBotFoldUsers`, edited by
+  `toggleBotFoldUser`). Gold (`kind`), `sys` and `readAloud` rows never fold.
+  Design reasons: the match is exact on purpose, not the "ends in bot" rule of
+  `isTtsBotName`, so a real chatter named like "Abbot" is never hidden (that
+  rule only costs a skipped line of speech; folding would hide the person).
+  The fold is display only and phone only: nothing is dropped or stored
+  differently, and the overlay page does not contain it. Folded rows do not
+  bump the "N new" pill, and a marked chatter is not spoken in TTS "all" mode
+  while the switch is on (`rowFolds`). `setBotFold` and the marked-list edit
+  call `refoldFeed`, which rebuilds the structure without changing row order.
+  Marking someone while the switch is off turns it on.
+- **Feed-down banner (phone only, 2026-12-02)**: `#feedAlarm` shows text from
+  `feedAlarmText(status, CHIP_STALE_MS)` whenever `status.tw` or `status.yt`
+  (ms since the hub last heard from that platform) is at or over the red-chip
+  threshold, e.g. "⚠ YouTube chat feed down · 2m". `renderStatus` sets it and
+  `updateFeedAlarm` hides it while `#banner` (disconnected) shows;
+  `showBanner` forgets the last text so the next status frame decides. Design
+  reasons: it mirrors the red chip exactly, so the two never disagree; it is
+  silent (no vibration, no speech) by the streamer's choice. It only knows the
+  poller's heartbeat, so a poller that is alive
+  but attached to the wrong video (heartbeats arriving, no chat) is not
+  detected. A null age (never seen) is not an alarm.
+- **Nickname field prefill (phone only, 2026-12-02)**: when the name sheet
+  opens for a chatter with no nickname, `#nickInput` holds their platform
+  name (`nickPrefill`: leading @ stripped, cut to `NICK_MAX_LEN` code points)
+  with class `prefill` (dimmed) until the first `input` event. `setNickField`
+  is the one writer of the field. On save, a value equal to the chatter's
+  real name means "no nickname": sent as `''` if a nickname exists, not sent
+  at all if none does. The real name is never stored as a nickname, so
+  clearing it later behaves the same as never having set one.
 
 ## 6. Deploy Runbook
 
@@ -1993,17 +2139,17 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
    (2026-11-12), so `scripts/deploy.sh`, run from this directory on `main`,
    can do the deploy, the retag and a two-pass `/api/version` check of
    `releaseVersion` and `commit`. Since 2026-11-25 it follows the tag
-   convention in `CLAUDE.md`: it creates `rollback-YYYY-MM-DD` at the commit
+   convention: it creates `rollback-YYYY-MM-DD` at the commit
    `deployed/multichat` points at before `wrangler deploy` (never moving an
    existing one; since 2026-11-30 a later deploy on the same day gets
    `rollback-YYYY-MM-DD-2`, `-3`, ... and the script prints which), and moves `deployed/multichat` only after both version
    checks pass. On a failed check it exits non-zero with `deployed/multichat
    NOT moved` and prints the command to run by hand. It proves the edge
-   script only; the DO adoption check in `CLAUDE.md` still applies.
+   script only; the DO adoption check still applies.
 3. **Poller (`tools/yt-poller/`) rollout** — the poller runs on an
    always-on host outside Cloudflare (your compose host), in a Docker Compose
    stack directory of your choosing. It is **rsync'd from this repo, never
-   hand-edited on the host** — see `CLAUDE.md`. Rollout pattern:
+   hand-edited on the host**. Rollout pattern:
    - **Step zero, every time, no exceptions**: fresh timestamped
      `tar -czf` of the whole stack directory (e.g.
      `/path/to/your/stack`) before touching anything — rsync,
@@ -2022,6 +2168,18 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
      host). Write the tar to a user-writable directory instead — a
      `~/backups/` (or similar) home-directory convention, not the stack
      path itself — e.g. `tar -czf ~/backups/<stack-name>-backup-<timestamp>.tar.gz /path/to/your/stack`.
+   - **Always save the container's logs before the rebuild, in the same
+     step-zero pass as the tar** (added 2026-12-18). `docker compose up -d`
+     recreates the container, and a recreated container's `docker logs` are
+     gone; the tar does not hold them (they live under Docker's own data
+     directory, not the stack directory). The requirement this protects:
+     the poller's logs are the only record of what it fetched, posted and
+     dropped, so a rollout must not erase the evidence for the bug it is
+     fixing. 2026-12-18 incident: a rollout wiped the 12-12 to 12-18 logs
+     while a follow-up fix still needed them. Write them next to the tar,
+     outside the stack directory — e.g.
+     `docker logs -t <container> > ~/backups/yt-poller-container-logs-<timestamp>.txt 2>&1`
+     — and check the file is non-empty before going on.
    - `rsync` the `tools/yt-poller/` contents to the stack directory on your
      compose host — e.g. `rsync -a --exclude=node_modules tools/yt-poller/ user@YOUR_POLLER_HOST:/path/to/your/stack`.
      The exclude matters: a bare `rsync -a` also syncs your local (gitignored)
@@ -2130,27 +2288,25 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
      meant to prevent, §Setup) — stop, don't delete the rollback backup, and
      rotate `MULTICHAT_RAIDQ_INGEST_SECRET` on both sides too (raidq no longer
      reads it since 2026-10-06, so a leftover raidq copy is dead).
-   - **Known gap (2026-08-20 incident): the `rtk` output-filter hook's
+   - **Known gap (2026-08-20 incident): a local output-filter hook's
      redaction pattern only matched `KEY=value` and missed YAML's
-     `KEY: "value"`** — two secrets printed in cleartext into local tee logs
-     during a session that read a value back through an `rtk`-wrapped `ssh`.
-     The pattern needs to cover both syntaxes. `rtk`'s config
-     (`~/Library/Application Support/rtk/filters.toml`) lives outside this
-     repo (global Homebrew tool, not a project dependency) — the fix
-     belongs there, not here; this doc only records the requirement so it
+     `KEY: "value"`** — two secrets printed in cleartext into local logs
+     during a session that read a value back through a filtered `ssh`.
+     The pattern needs to cover both syntaxes. That filter's config lives
+     outside this repo (a global local tool, not a project dependency) — the
+     fix belongs there, not here; this doc only records the requirement so it
      isn't rediscovered blind next time. Whoever owns that config should
      add a redaction test asserting both `SECRET=abc123` and
      `secret_key: "abc123"` get masked.
    - **Reading a secret value back after rotation (e.g. for a password
      manager) must happen in a plain terminal you control directly, never
-     via any command Claude Code runs.** `rtk` tees raw output from every
-     Bash-tool command (not just `ssh`) to local log files
-     (`~/Library/Application Support/rtk/tee/`) for its output-filter
-     feature — an `ssh`/`grep` that prints the value back,
-     run through Claude Code's Bash tool (rtk-wrapped or not — the tee
+     via any command an AI coding assistant runs.** Output-filter tooling may
+     tee raw output from every shell command (not just `ssh`) to local log
+     files for its own use — an `ssh`/`grep` that prints the value back,
+     run through the assistant's shell tool (filtered or not — the tee
      happens regardless of the filter), recreates the exact leak this
      incident was about. Copy the command, run it yourself in a separate
-     terminal window outside any Claude Code session.
+     terminal window outside any assistant session.
 
 ## 7. Known Caveats
 
@@ -2188,13 +2344,13 @@ All client behavior lives in the inline `<script>` inside `pageHtml()`
   parsed frame) and, deliberately, still doesn't rethrow — one bad frame must
   never stop the next one from rendering.
 - **iOS: reload doesn't replay the audio-unlock gesture** — *addressed
-  2026.07.20.3 by hardening A* (§5), still manual-smoke-only on-device.
+  2026-12-18 by the speech unlock* (§5, "Speech unlock"; earlier 2026.07.20.3
+  hardening A is replaced), still manual-smoke-only on-device.
   Previously, on a page reload with `multichat-speak` already `on`, no `speak()`
   ran inside a user gesture, so iOS could leave `speechSynthesis` gated behind a
   toggle that already read on and the first financial utterance after a reload
-  could silently fail. The `unlockTts` one-time `click`/`touchstart` listener
-  now fires a silent zero-volume utterance inside the first post-load gesture to
-  unlock audio. Audible behavior and iOS unlock remain manual-smoke-only (not
+  could silently fail. `unlockSpeech` now holds speech until the first post-load
+  tap and speaks inside that tap. Audible behavior and iOS unlock remain manual-smoke-only (not
   automatable via vitest); **TODO-verify** the hardening on an actual iOS
   device.
 - **R2 first-`PUT` 501 retry.** Not documented or referenced anywhere in

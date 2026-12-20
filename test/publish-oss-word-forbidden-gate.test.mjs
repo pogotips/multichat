@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanEnv, OSS_TEST_TIMEOUT_MS } from './helpers/oss-fixtures.mjs';
+import { stripDir } from '../tools/strip-private-regions.mjs';
 
 vi.setConfig({ testTimeout: OSS_TEST_TIMEOUT_MS });
 
@@ -134,6 +135,7 @@ describe.skipIf(!HAS_PATTERNS)('publish-oss.sh whole-word FORBIDDEN gate', () =>
       encoding: 'utf8',
     });
     expect(rsync.status).toBe(0);
+    expect(stripDir(stage).errors).toEqual([]);
     const result = runWordGate(stage);
     if (result.status !== 0) {
       // eslint-disable-next-line no-console

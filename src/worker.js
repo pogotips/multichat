@@ -13,7 +13,7 @@ import {
   reactionSpawnUnits, spawnReactionParticle,
   OVERLAY_PARAM_SPEC, OVERLAY_FONT_STACKS, validateOverlayConfig,
   sanitizeSpokenBody, markMatchesQueueItem, stripControlChars, stripUrls,
-  collapseRepeatedChars, detectReplayGap, userKeyOf, createMessageStore,
+  collapseRepeatedChars, cleanSpokenNumbers, detectReplayGap, userKeyOf, createMessageStore,
   NICK_MAX_LEN, NICK_MAX_ENTRIES, NICK_STORAGE_KEY, isNickKey, cleanNick, relabelRow,
   NICK_NAMES_STORAGE_KEY, atHandle, mentionNicks,
   FEED_CURSOR_KEY, FEED_CURSOR_MAX_AGE_MS, FEED_CURSOR_WRITE_MIN_MS, RING_REPLAY_EVENT_ID, readFeedCursor, createFeedCursor,
@@ -21,16 +21,20 @@ import {
   stripEmoteRanges,
   WATCHDOG_MS, IDLE_DISCONNECT_MS, SUPERSEDED_ALARM_INTERVALS,
   TTS_MODES, TTS_MODE_KEY, TTS_BOT_NAMES, TTS_CHAT_MAX_AGE_MS, TTS_QUEUE_CAP, TTS_STALL_BASE_MS, TTS_STALL_PER_CHAR_MS, TTS_STALL_MAX_MS, ttsStallMs, CLIENT_ERROR_SEND_MAX, TTS_CHAT_TEXT_MAX, TTS_MODE_ICONS, TTS_MUTE_KEY, TTS_MUTE_ICONS,
-  nextTtsMode, isTtsBotName, chatSpeakSkipReason, formatChatUtterance, readoutUtterance, enqueueSpeechItem, parseTtsCommand, applyTtsCommand,
+  nextTtsMode, isTtsBotName, chatSpeakSkipReason, formatChatUtterance, readoutUtterance, translationUtterance, tapSpeechBlocked, enqueueSpeechItem, parseTtsCommand, applyTtsCommand,
   shouldForceYtReconnect, YT_CHIP_RED_MS, YT_FORCE_RED_MS, YT_FORCE_FRAME_FRESH_MS, YT_FORCE_CAP_MS,
   TRANSLATE_TEXT_MAX, estimateTokens, neuronsFor, NEURON_RATES, normalizeForCompare, extractModelText, translateLabel, translateRequestText, translateRetryable,
 } from './lib.js';
+import {
+  BOT_FOLD_KEY, BOT_FOLD_USERS_KEY, BOT_FOLD_USERS_MAX, BOT_FOLD_BODY_MAX, BOT_FOLD_LABEL_NAMES,
+  isListedBotName, botFoldReason, parseBotFoldUsers, toggleBotFoldUser, botFoldLabel, feedAlarmText, nickPrefill,
+} from './lib.js';
 import { ICON_180_B64, ICON_192_B64, ICON_512_B64, FAVICON_32_B64 } from './assets.js';
 
-const RELEASE_VERSION = '2026.11.30.4'; // CalVer, human-facing
+const RELEASE_VERSION = '2026.12.18.1'; // CalVer, human-facing
 
 // ── OBS overlay: server TTS (Workers AI) ────────────────────────────────────
-// Model + speaker as single-source constants (per Jon's ask) — verified live
+// Model + speaker as single-source constants (per the owner's ask) — verified live
 // against developers.cloudflare.com/workers-ai/models/aura-2-en/ during
 // Phase 0 recon: $0.03/1k chars, 40-voice enum, binding returns a
 // ReadableStream of MPEG audio. Switching to @cf/deepgram/aura-1 (cheaper,
@@ -76,6 +80,8 @@ const IRC_RECYCLE_MS = 30 * 60_000; // clean-close + reconnect the Twitch socket
 const TWITCH_HELIX_POLL_MS = 15_000;    // Get Streams poll cadence, only while SSE clients attached
 const TW_VIEWERS_STALE_MS = 2 * TWITCH_HELIX_POLL_MS;  // 2 missed polls = stale
 const YT_COUNTS_STALE_MS = 30_000;      // 2x the yt-poller's 15s heartbeat cadence
+const YT_LIVE_HOLD_MS = 60_000;         // a 'live' poller report keeps YouTube counted live this long, so one failed YouTube API call can't flicker the dot
+const YT_LIVE_CHAT_MS = 120_000;        // a YouTube chat message this recent counts as live; covers a poller that can't read liveness (e.g. no API key) and reports 'unknown' forever
 // Reactions are pushed only while a poll's bucket total is nonzero (see
 // tools/yt-poller/poller.mjs) rather than on a fixed cadence like the
 // heartbeat, so this can't be "2x the poll interval" — it's short on purpose:
@@ -116,6 +122,8 @@ const EVENTSUB_STALE_MS = 10 * 60_000;         // reject notifications older tha
 const EVENTSUB_ID_MAX = 500;                   // bounded dedupe set for at-least-once retries
 const EVENTSUB_PENDING_GRACE_MS = 10 * 60_000; // webhook_callback_verification_pending grace before treated as dead
 const EVENTSUB_ENSURE_INTERVAL_MS = 24 * 60 * 60_000; // re-check cadence once every desired sub is healthy
+const EVENTSUB_SCOPE_RETRY_MS = 24 * 60 * 60_000;      // re-try a create after a scope_not_granted 403 only this often. The scope check is a proxy: Twitch decides from the broadcaster's grant at create time,
+                                                       // which a re-consent can change without a DO restart or a new stored token, so a skip is never permanent (see createEventSubSubscription).
 const EVENTSUB_ENSURE_RETRY_MS = 60 * 60_000;          // faster re-check cadence while anything is unhealthy (e.g. secret not yet set)
 // One scope per sub type — feeds createEventSubSubscription's generic 403
 // diagnosis (see diagnoseScope403). channel.moderate isn't here: its 8
@@ -566,7 +574,7 @@ const TTS_MAX_BYTES = 2048; // generous for a short JSON {text} body — this is
 
 // Real-money endpoint (Workers AI, $0.03/1k chars on the default model) —
 // every failure mode here fails SILENT to the caller (204, no error body)
-// and LOUD to the operator (one ev log line), per Jon's explicit ask: a
+// and LOUD to the operator (one ev log line), per the owner's explicit ask: a
 // viewer/OBS source should never see a TTS error, but silent throttling
 // reading as "TTS is broken" mid-stream is worse than a log line. The DO
 // gate (handleTtsAllow) does the actual kill/minute/budget accounting — this
@@ -654,7 +662,7 @@ async function handleNick(req, env, ctx, url) {
 
 // Admin path for the TTS kill-switch — gated on requireOverlayToken /
 // MULTICHAT_OVERLAY_SECRET, restored 2026-08-27 after a brief unauthenticated
-// window (Jon's call to walk it back: the separate MULTICHAT_ADMIN_SECRET
+// window (the owner's call to walk it back: the separate MULTICHAT_ADMIN_SECRET
 // stays retired — one secret, not a fourth — but the route itself needs a
 // gate). Same secret /tts and /overlay/config already check; not a new
 // value, just reused here too. Only op supported is tts_kill.
@@ -825,7 +833,7 @@ function requireViewToken(url, env) {
 // load, /tts (the billed endpoint), and /overlay/admin (the kill switch,
 // gate restored 2026-08-27) all gate on this — one secret, deliberately not
 // a separate MULTICHAT_ADMIN_SECRET (retired, no longer checked anywhere).
-// /overlay itself does NOT gate on this (Jon's call) — it embeds whatever
+// /overlay itself does NOT gate on this (the owner's call) — it embeds whatever
 // `t` it was given for the client to use against /events/`/tts` itself.
 function requireOverlayToken(url, env) {
   return requireToken(url, env.MULTICHAT_OVERLAY_SECRET);
@@ -892,6 +900,9 @@ export class ChatHub {
     this.ytCountsAt = 0;           // ms epoch of the last heartbeat that carried either field
     this.ytReactions = null;       // { emoji, intensity } from the last nonzero reaction-burst POST
     this.ytReactionsAt = 0;        // ms epoch of that POST — see YT_REACTIONS_STALE_MS
+    this.ytLivenessAt = 0;         // ms epoch of the last poller heartbeat whose body carried a string `liveness`
+    this.ytLiveAt = 0;             // ms epoch of the last heartbeat whose liveness was 'live'
+    this.ytChatAt = 0;             // ms epoch of the last YouTube chat message pushed
     this.lastSeen = { tw: 0, yt: 0 }; // last inbound activity per platform, for status chips + IRC watchdog
     this.hasConnectedOnce = false;    // gap recovery only fires on reconnect, not first connect
     this.lastTwTmiSentTs = 0;         // dedupe cutoff for gap recovery (Twitch's own tmi-sent-ts, not our ts)
@@ -911,6 +922,8 @@ export class ChatHub {
     this.esEnsured = false;             // true once ensureEventSubSubscriptions has run at least once
     this.esScopeChecked = false;        // true once logEventSubScopeCheck has run (once per DO lifetime)
     this.esScopeCheckResult = null;     // { hasBitsRead, hasAllEventSubScopes, hasAllModerateScopes, scopes, checkedAt } from the last successful scope check, or null if none has succeeded — feeds createEventSubSubscription's 403-cause diagnosis (see diagnoseScope403 / logEventSubScopeCheck)
+    this.esScopeBlockedAt = new Map();  // sub type -> ms epoch of the last real create that came back 403 + scope_not_granted; creates are skipped for EVENTSUB_SCOPE_RETRY_MS after it
+    this.esScopeSkipLogged = new Set(); // types whose eventsub_create_skipped line has been logged this DO lifetime
     this.esLastEnsured = 0;             // ms epoch of the last ensure run
     this.esAllHealthy = false;          // true iff every desired sub was already enabled+correct-version at the last ensure — gates hourly vs daily recheck
     this.esModerateHealthy = false;     // true iff channel.moderate is enabled+correct-version — decides row ownership (see applyClearchat/applyClearmsg); persisted (ctx.storage key 'esModerateHealthy') so a DO cold start doesn't forget a healthy sub and double-render. Hydrated below, blocking fetch() until it resolves.
@@ -1071,11 +1084,16 @@ export class ChatHub {
     // raidq cron's secret authenticates it for /ingest/yt at all, but must
     // never gain a capability (forging YT liveness or viewer/like counts)
     // it was never meant to have — same privilege-confusion class the
-    // two-secret split exists to prevent (see CLAUDE.md).
+    // two-secret split exists to prevent (see docs/ARCHITECTURE.md).
     if (req.headers.get('x-multichat-caller') !== 'poller') {
       return new Response('forbidden', { status: 403 });
     }
     this.lastSeen.yt = Date.now();
+    const liveBefore = ytLiveFlag(this.ytLivenessAt, this.ytLiveAt, this.ytChatAt, Date.now());
+    if (typeof body.liveness === 'string') {
+      this.ytLivenessAt = Date.now();
+      if (body.liveness === 'live') this.ytLiveAt = this.ytLivenessAt;
+    }
     // forensics rec 4: unconditional, every heartbeat — this is health
     // telemetry (poller-side fetch activity), not a gated "did it change"
     // update like the viewer/like counts_update lines below. Distinct ev
@@ -1100,7 +1118,7 @@ export class ChatHub {
     // error. Stamping ytCountsAt only when a field actually lands means a
     // heartbeat with neither field can't quietly reset the staleness clock.
     let gotCounts = false;
-    let changed = false;
+    let changed = liveBefore !== ytLiveFlag(this.ytLivenessAt, this.ytLiveAt, this.ytChatAt, Date.now());
     // Counts are whole and non-negative; anything else is "no update", never a chip value.
     if (Number.isSafeInteger(body.viewers) && body.viewers >= 0) {
       if (body.viewers !== this.ytViewers) {
@@ -1141,7 +1159,7 @@ export class ChatHub {
     // secret authenticates it for /ingest/yt at all, but must never gain a
     // capability (animating a live broadcast) it was never meant to have —
     // same privilege-confusion class the two-secret split exists to
-    // prevent (see CLAUDE.md).
+    // prevent (see docs/ARCHITECTURE.md).
     if (req.headers.get('x-multichat-caller') !== 'poller') {
       return new Response('forbidden', { status: 403 });
     }
@@ -1186,7 +1204,7 @@ export class ChatHub {
     // membership-renewal chat POSTs, but must never gain chat-moderation
     // capability (marking arbitrary rows/authors deleted) just because both
     // callers write to the same feed — same privilege-confusion class the
-    // two-secret split already exists to prevent (see CLAUDE.md).
+    // two-secret split already exists to prevent (see docs/ARCHITECTURE.md).
     if (req.headers.get('x-multichat-caller') !== 'poller') {
       return new Response('forbidden', { status: 403 });
     }
@@ -1348,7 +1366,7 @@ export class ChatHub {
   //     the actual spend ceiling, so it must not silently reset to 0 the
   //     next time the DO cold-starts mid-day. Window is UTC midnight (the
   //     stored day string vs today's, both from Date.prototype.toISOString
-  //     which is always UTC) -- gate-2 confirms this, per Jon's ask.
+  //     which is always UTC) -- gate-2 confirms this, per the owner's ask.
   //
   // chars is pre-charged against the daily budget before generation runs --
   // a failed generation over-counts slightly. That errs toward
@@ -1733,6 +1751,12 @@ export class ChatHub {
       // index 0 is always the oldest entry still held. The client compares
       // its own Last-Event-ID against this to detect a replay gap.
       ringFloor: this.ring.length ? this.ring[0].id : null,
+      // Channel-known-live per platform: true | false | null (unknown). The
+      // PWA greys the chip dot on false; see twLiveFlag / ytLiveFlag.
+      live: {
+        tw: twLiveFlag(this.twViewers, this.twViewersAt, TW_VIEWERS_STALE_MS, now),
+        yt: ytLiveFlag(this.ytLivenessAt, this.ytLiveAt, this.ytChatAt, now),
+      },
       counts: {
         twViewers: countField(this.twViewers, this.twViewersAt, TW_VIEWERS_STALE_MS, now),
         twFollowers: countField(this.twFollowers, this.twFollowersAt, TW_FOLLOWERS_STALE_MS, now),
@@ -1820,6 +1844,7 @@ export class ChatHub {
     this.ring.push(msg);
     if (this.ring.length > RING_SIZE) this.ring.shift();
     this.lastSeen[platform] = msg.ts;
+    if (platform === 'yt') this.ytChatAt = msg.ts;
     if (platform === 'tw') {
       if (meta.id) this.rememberTwitchId(meta.id);
       if (meta.ts && meta.ts > this.lastTwTmiSentTs) this.lastTwTmiSentTs = meta.ts;
@@ -2847,6 +2872,17 @@ export class ChatHub {
   }
 
   async createEventSubSubscription(token, want, callback) {
+    // Back off a create that already failed 403 for a missing scope (126 error
+    // logs in 2 days in prod). Time-boxed: the grant can change without a restart.
+    const blockedAt = this.esScopeBlockedAt.get(want.type);
+    if (blockedAt !== undefined && Date.now() - blockedAt < EVENTSUB_SCOPE_RETRY_MS &&
+        this.diagnoseScope403(want.type) === 'scope_not_granted') {
+      if (!this.esScopeSkipLogged.has(want.type)) {
+        this.esScopeSkipLogged.add(want.type);
+        console.log(JSON.stringify({ ev: 'eventsub_create_skipped', type: want.type, reason: 'scope_not_granted' }));
+      }
+      return;
+    }
     try {
       const res = await spannedFetch('eventsub_create', () => fetch('https://api.twitch.tv/helix/eventsub/subscriptions', {
         method: 'POST',
@@ -2864,6 +2900,7 @@ export class ChatHub {
         signal: AbortSignal.timeout(TWITCH_API_TIMEOUT_MS),
       }));
       if (res.status === 409) {
+        this.esScopeBlockedAt.delete(want.type);
         console.log(JSON.stringify({ ev: 'eventsub_create_conflict', type: want.type })); // benign — already exists
         return;
       }
@@ -2884,8 +2921,10 @@ export class ChatHub {
           ev: 'eventsub_create_failed', type: want.type, status: res.status, body: bodyText.slice(0, 500),
           ...(diagnosis ? { diagnosis } : {}),
         }));
+        if (diagnosis === 'scope_not_granted') this.esScopeBlockedAt.set(want.type, Date.now());
         return;
       }
+      this.esScopeBlockedAt.delete(want.type);
       console.log(JSON.stringify({ ev: 'eventsub_created', type: want.type, version: want.version }));
     } catch (err) {
       console.error(JSON.stringify({ ev: 'eventsub_create_failed', type: want.type, err: String(err) }));
@@ -3770,6 +3809,23 @@ function ircMeta(line, preParsedTags) {
 // stored, so it can never drift from "now". A stale count keeps its last v —
 // the client dims it rather than blanking it (never lie by going silent AND
 // never lie by looking fresh).
+// Is the channel known live? true | false | null (unknown). Twitch: a fresh
+// successful viewer poll says so (viewers null = no stream; 0 is still live).
+export function twLiveFlag(viewers, at, staleMs, now) {
+  if (!at || now - at > staleMs) return null;
+  return viewers != null;
+}
+
+// YouTube: null without a fresh poller liveness report (old poller / poller
+// down); else live while a 'live' report is within YT_LIVE_HOLD_MS or chat is
+// within YT_LIVE_CHAT_MS.
+export function ytLiveFlag(livenessAt, liveAt, chatAt, now) {
+  if (!livenessAt || now - livenessAt > YT_COUNTS_STALE_MS) return null;
+  if (liveAt && now - liveAt < YT_LIVE_HOLD_MS) return true;
+  if (chatAt && now - chatAt < YT_LIVE_CHAT_MS) return true;
+  return false;
+}
+
 export function countField(value, at, staleMs, now) {
   if (value == null || !at) return { v: null, stale: false };
   return { v: value, stale: now - at > staleMs };
@@ -3899,8 +3955,9 @@ export function filterRecoveredMessages(lines, { cutoffTs, floorTs, seenIds }) {
 }
 
 // Allowlist for YouTube emoji image hosts (implemented as isAllowedEmojiUrl in lib.js).
-// ggpht.com/googleusercontent.com serve member-custom emoji; gstatic.com
-// serves YouTube's own globally-supported (non-member) emoji images — added
+// ggpht.com/googleusercontent.com serve member-custom emoji (host-only check);
+// gstatic.com is a shared Google CDN, so it is accepted only under the path
+// /youtube/img/emojis/. It serves YouTube's own globally-supported (non-member) emoji images — added
 // alongside the class (b) fix in normalize.mjs (PR #40, internal audit
 // 2026-08-08), per the vendored lib's fixture shape. Unconfirmed against live traffic —
 // emoji_host_rejected logging (below) is the safety net if real gstatic
@@ -4615,6 +4672,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   #banner.show { display: block; }
   #staleIndicator { position: fixed; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); background: #4a3a12; color: #e8c46a; border: 1px solid #6b5320; border-radius: 999px; padding: 4px 12px; font-size: 11px; display: none; z-index: 18; pointer-events: none; }
   #staleIndicator.show { display: block; }
+  #tts-unlock { position: fixed; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); left: 8px; background: #1f1f26; color: #e8e8ea; border: 1px solid #333; border-radius: 999px; padding: 4px 12px; font-size: 11px; display: none; z-index: 17; }
   #topbar { position: fixed; top: calc(6px + env(safe-area-inset-top, 0px)); left: 8px; right: 8px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; font-size: 10px; color: #666; z-index: 10; pointer-events: none; }
   #debugRow { display: none; position: fixed; top: calc(20px + env(safe-area-inset-top, 0px)); left: 8px; right: 8px; text-align: center; font-size: 9px; color: #666; z-index: 10; pointer-events: none; }
   #chips { display: flex; gap: 8px; justify-self: center; }
@@ -4635,12 +4693,26 @@ function pageHtml(myName, extraCurses, sayAs) {
   #reactions { margin-left: 3px; letter-spacing: 1px; min-width: 0; overflow: hidden; }
   #reactions.pulse { animation: reactionsPulse 400ms ease; }
   @keyframes reactionsPulse { 0% { transform: scale(1); } 50% { transform: scale(1.35); } 100% { transform: scale(1); } }
-  #controls { display: flex; flex-wrap: nowrap; gap: 4px; pointer-events: none; justify-self: end; }
+  #controls { display: flex; flex-wrap: nowrap; gap: 2px; pointer-events: none; justify-self: end; }
   #controls button { white-space: nowrap; }
   #muteToggle.muted { background: #4a1f1f; border-color: #8a3a3a; }
-  #fontToggle, #muteToggle, #speakToggle, #gifsToggle, #tokenToggle { pointer-events: auto; background: #1f1f26; color: #e8e8ea; border: 1px solid #333; border-radius: 4px; font-size: 10px; padding: 2px 6px; }
-  #tokenPrompt { position: fixed; top: 40%; left: 50%; transform: translateX(-50%); background: #1f1f26; border: 1px solid #333; border-radius: 8px; padding: 12px; display: none; z-index: 25; gap: 6px; }
+  #fontToggle, #muteToggle, #speakToggle, #gifsToggle, #botToggle, #tokenToggle { pointer-events: auto; background: #1f1f26; color: #e8e8ea; border: 1px solid #333; border-radius: 4px; font-size: 10px; padding: 1px 3px; }
+  /* Fold on: the no-entry sign sits on top of the robot, not beside it. */
+  #botToggle { position: relative; }
+  #botToggle.on::after { content: '🚫'; position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; opacity: 0.75; }
+  /* Bot-row fold: one thin head line per run of bot rows; the rows sit in the
+     body, hidden until the head is tapped. */
+  .botfold-head { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 1px 0; color: #6a6a72; font: inherit; font-size: 0.8em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .botfold-body { display: none; padding-left: 8px; border-left: 2px solid #2a2a32; }
+  .botfold.open > .botfold-body { display: block; }
+  /* Silent feed-down banner: sits above #staleIndicator so both can show. */
+  #feedAlarm { position: fixed; bottom: calc(38px + env(safe-area-inset-bottom, 0px)); left: 50%; transform: translateX(-50%); max-width: 92%; background: #e2b93b; color: #1a1400; border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 700; white-space: nowrap; display: none; z-index: 19; pointer-events: none; }
+  #feedAlarm.show { display: block; }
+  /* Fixed width so it fits 320 px, and near the top so the keyboard does not cover it. */
+  #tokenPrompt { position: fixed; top: max(16px, 14%); left: 50%; transform: translateX(-50%); width: min(92vw, 360px); box-sizing: border-box; background: #1f1f26; border: 1px solid #333; border-radius: 8px; padding: 12px; display: none; z-index: 25; flex-direction: column; gap: 6px; }
   #tokenPrompt.show { display: flex; }
+  #tokenRow { display: flex; gap: 6px; }
+  #tokenRow input { flex: 1; min-width: 0; }
   #tokenPrompt input { background: #0b0b0f; color: #e8e8ea; border: 1px solid #333; border-radius: 4px; padding: 6px; font-size: 13px; }
   #tokenPrompt button { background: #5096ff; color: #0b0b0f; border: none; border-radius: 4px; padding: 6px 10px; font-weight: 700; }
   #sheetBackdrop { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 24; overscroll-behavior: contain; }
@@ -4649,14 +4721,18 @@ function pageHtml(myName, extraCurses, sayAs) {
   #sheetHead { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; font-weight: 600; border-bottom: 1px solid var(--sheet-border); }
   #sheetClose { background: none; border: 0; color: inherit; font-size: 22px; line-height: 1; padding: 4px 10px; cursor: pointer; }
   #sheetStats { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 12px; font-size: 12px; color: var(--sheet-muted, #9aa); }
-  #sheetStatsText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  #sheetStatsText { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   #sheetCopy { display: flex; gap: 6px; flex-shrink: 0; }
   #sheetCopy.hidden { display: none; }
   #sheetNick { display: flex; gap: 6px; padding: 4px 12px 8px; }
   #sheetNick.hidden { display: none; }
   #nickInput { flex: 1; min-width: 0; font-size: 16px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--sheet-border); background: transparent; color: inherit; }
+  /* Dimmed while the field only holds the chatter's own name (nickPrefill), not a saved nickname. */
+  #nickInput.prefill { color: var(--sheet-muted, #9aa); }
   #nickSave { padding: 6px 12px; border-radius: 6px; background: var(--sheet-border); color: inherit; border: 0; cursor: pointer; }
-  #sheetCopy button { padding: 2px 8px; font-size: 12px; border-radius: 6px; background: var(--sheet-border); color: inherit; border: 0; cursor: pointer; }
+  #sheetCopy button, #sheetFold { padding: 2px 8px; font-size: 12px; border-radius: 6px; background: var(--sheet-border); color: inherit; border: 0; cursor: pointer; }
+  #sheetFold { flex-shrink: 0; white-space: nowrap; }
+  #sheetFold.hidden { display: none; }
   #sheetList { overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; padding: 6px 10px; }
   /* iOS scroll-lock while the sheet is open: the feed behind the backdrop
      must not scroll (sheet-open is added in openSheet and removed in
@@ -4668,12 +4744,14 @@ function pageHtml(myName, extraCurses, sayAs) {
 <body>
 <div id="banner">disconnected — reconnecting…</div>
 <div id="staleIndicator">connection lagging…</div>
+<div id="feedAlarm" role="status"></div>
 <div id="topbar">
   <button id="tokenToggle">⚿</button>
   <div id="chips"><span class="chip" id="chip-tw">TW<span class="count" id="count-tw"></span></span><span class="chip" id="chip-yt">YT<span class="count" id="count-yt"></span></span><span id="reactions"></span></div>
   <div id="controls">
     <button id="muteToggle">🔔</button>
     <button id="speakToggle">🔊</button>
+    <button id="botToggle" aria-label="Fold bot rows">🤖</button>
     <button id="gifsToggle">🎞️</button>
     <button id="fontToggle">A</button>
   </div>
@@ -4682,11 +4760,14 @@ function pageHtml(myName, extraCurses, sayAs) {
 <div id="feed"></div>
 <div id="pullIndicator"></div>
 <button id="resume"></button>
+<button type="button" id="tts-unlock">🔈 Tap to turn on speech</button>
 <div id="tokenPrompt">
-  <input id="tokenInput" type="text" placeholder="paste token" autocomplete="off">
-  <button id="tokenSubmit">Connect</button>
+  <div id="tokenRow">
+    <input id="tokenInput" type="text" placeholder="paste token" autocomplete="off">
+    <button id="tokenSubmit">Connect</button>
+  </div>
 </div>
-<div id="sheetBackdrop"><div id="sheet" role="dialog" aria-modal="true"><div id="sheetHead"><span id="sheetTitle"></span><button id="sheetClose" type="button" aria-label="Close">&times;</button></div><div id="sheetStats"><span id="sheetStatsText"></span><span id="sheetCopy"><button id="copyAt" type="button" aria-label="Copy at-handle">@</button></span></div><form id="sheetNick"><input id="nickInput" type="text" maxlength="${NICK_MAX_LEN}" placeholder="Nickname (shown and spoken)" aria-label="Nickname" autocomplete="off" autocapitalize="words" enterkeyhint="done"><button id="nickSave" type="submit">Save</button></form><div id="sheetList"></div></div></div>
+<div id="sheetBackdrop"><div id="sheet" role="dialog" aria-modal="true"><div id="sheetHead"><span id="sheetTitle"></span><button id="sheetClose" type="button" aria-label="Close">&times;</button></div><div id="sheetStats"><span id="sheetStatsText"></span><span id="sheetCopy"><button id="copyAt" type="button" aria-label="Copy at-handle">@</button></span><button id="sheetFold" type="button"></button></div><form id="sheetNick"><input id="nickInput" type="text" maxlength="${NICK_MAX_LEN}" placeholder="Nickname (shown and spoken)" aria-label="Nickname" autocomplete="off" autocapitalize="words" enterkeyhint="done"><button id="nickSave" type="submit">Save</button></form><div id="sheetList"></div></div></div>
 <script>
 (function () {
   const params = new URLSearchParams(location.hash.slice(1));
@@ -4761,6 +4842,15 @@ function pageHtml(myName, extraCurses, sayAs) {
   const sheetNick = document.getElementById('sheetNick');
   const nickInput = document.getElementById('nickInput');
   const nickSave = document.getElementById('nickSave');
+  // Nickname field default (2026-12-02): with no nickname set the field opens
+  // holding the chatter's own platform name (nickPrefill), dimmed, ready to edit.
+  const NICK_MAX_LEN = ${NICK_MAX_LEN};
+  let sheetRealName = ''; // msgs[0].user of the open sheet, trimmed
+  let sheetPrefill = '';  // nickPrefill(sheetRealName)
+  let sheetHasNick = false;
+  const sheetFold = document.getElementById('sheetFold');
+  const feedAlarmEl = document.getElementById('feedAlarm');
+  let feedAlarmMsg = ''; // feedAlarmText of the last status frame; '' = no feed is down
 
   // forensics rec 5: minimal error beacon — this investigation hit a hard
   // wall trying to explain a reported red YT chip with no way to see what
@@ -4856,6 +4946,34 @@ function pageHtml(myName, extraCurses, sayAs) {
     updateDebugRow();
   });
 
+  // ── Bot-row fold ─────────────────────────────────────────────────────
+  // Default OFF. On = every run of adjacent bot rows collapses into one thin
+  // row in this phone's feed; tapping it opens that run. Bots are the
+  // TTS_BOT_NAMES accounts (exact name only, see isListedBotName) plus any
+  // chatter marked as a bot in the name sheet. Display only: nothing is
+  // dropped, and the overlay is untouched. The DOM half lives next to addRow.
+  const BOT_FOLD_KEY = ${jsonForScript(BOT_FOLD_KEY)};
+  const BOT_FOLD_USERS_KEY = ${jsonForScript(BOT_FOLD_USERS_KEY)};
+  const BOT_FOLD_USERS_MAX = ${BOT_FOLD_USERS_MAX};
+  const BOT_FOLD_BODY_MAX = ${BOT_FOLD_BODY_MAX};
+  const BOT_FOLD_LABEL_NAMES = ${BOT_FOLD_LABEL_NAMES};
+  const botToggle = document.getElementById('botToggle');
+  let botFoldOn = localStorage.getItem(BOT_FOLD_KEY) === 'on';
+  let botFoldUsers = parseBotFoldUsers(localStorage.getItem(BOT_FOLD_USERS_KEY));
+  function updateBotToggleLabel() {
+    botToggle.textContent = '🤖';
+    if (botFoldOn) botToggle.classList.add('on'); else botToggle.classList.remove('on');
+    botToggle.setAttribute('aria-pressed', botFoldOn ? 'true' : 'false');
+  }
+  updateBotToggleLabel();
+  function setBotFold(on) {
+    botFoldOn = on;
+    localStorage.setItem(BOT_FOLD_KEY, on ? 'on' : 'off');
+    updateBotToggleLabel();
+    refoldFeed();
+  }
+  botToggle.addEventListener('click', () => { setBotFold(!botFoldOn); });
+
   // ── TTS read-aloud ───────────────────────────────────────────────────
   const speakToggle = document.getElementById('speakToggle');
   const muteToggle = document.getElementById('muteToggle');
@@ -4937,9 +5055,20 @@ function pageHtml(myName, extraCurses, sayAs) {
   ${markMatchesQueueItem}
   ${nextTtsMode}
   ${isTtsBotName}
+  ${isListedBotName}
+  ${botFoldReason}
+  ${parseBotFoldUsers}
+  ${toggleBotFoldUser}
+  ${botFoldLabel}
+  ${feedAlarmText}
+  ${nickPrefill}
   ${chatSpeakSkipReason}
+  ${collapseRepeatedChars}
+  ${cleanSpokenNumbers}
   ${formatChatUtterance}
   ${readoutUtterance}
+  ${translationUtterance}
+  ${tapSpeechBlocked}
   ${enqueueSpeechItem}
   ${ttsStallMs}
   ${parseTtsCommand}
@@ -5063,6 +5192,16 @@ function pageHtml(myName, extraCurses, sayAs) {
   let speechQueue = [];
   let currentSpeech = null;
   let speaking = false;
+  // iOS only makes sound for speechSynthesis.speak() once a speak() call has run
+  // synchronously inside a real tap on this page load. Until then speakNext
+  // holds the queue (see unlockSpeech and the capture-phase click listener).
+  let ttsUnlocked = false;
+  // The held line the unlock tap started. The mode button's own handler runs in
+  // that same tap, after unlockSpeech; it must not read this line as "speaking,
+  // so this tap means stop". One-shot: cleared by the first mode tap.
+  // ponytail: line identity, not same-tap detection. An unlock tap elsewhere,
+  // then a mode tap during that same line, cycles the mode instead of stopping.
+  let ttsUnlockLine = null;
   let keepaliveTimer = null;
   let speechGeneration = 0;
   // Android Chrome: speechSynthesis.pause() behaves like cancel() and resume()
@@ -5127,6 +5266,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   }
 
   function speakNext() {
+    if (!ttsUnlocked) return;
     while (speechQueue.length) {
       const item = speechQueue.shift();
       if (item.msg && (item.msg.deleted || item.msg.superseded)) continue;
@@ -5135,6 +5275,7 @@ function pageHtml(myName, extraCurses, sayAs) {
       currentSpeech = item;
       const gen = speechGeneration;
       const utter = new SpeechSynthesisUtterance(item.text);
+      if (item.warmup) utter.volume = 0; // unlock-only utterance: silent
       utter.onend = () => { if (gen === speechGeneration && currentUtter === utter) { clearSpeechWatch(); currentSpeech = null; speakNext(); } };
       utter.onerror = () => { if (gen === speechGeneration && currentUtter === utter) { clearSpeechWatch(); currentSpeech = null; speakNext(); } };
       clearSpeechWatch();
@@ -5148,7 +5289,7 @@ function pageHtml(myName, extraCurses, sayAs) {
         clearSpeechWatch();
         currentSpeech = null;
         speakNext();
-      }, ttsStallMs(item.text));
+      }, item.warmup ? 1500 : ttsStallMs(item.text));
       window.speechSynthesis.speak(utter);
       return;
     }
@@ -5164,11 +5305,35 @@ function pageHtml(myName, extraCurses, sayAs) {
 
   // A Read-Out-Loud redeem is spoken once like a gold alert (the once-per-id
   // gate is fireEmission's), but the line is the viewer's chat text, so it
-  // goes through formatChatUtterance (mention, curse and emote rules).
+  // goes through readoutUtterance (the chat line's mention, curse and emote
+  // rules; an empty body is not spoken).
   function maybeSpeakReadout(msg) {
     const text = readoutUtterance(msg, TTS_EXTRA_CURSES, TTS_SAY_AS);
     if (!text) return;
     speechQueue = enqueueSpeechItem(speechQueue, { text, gold: true, msg, twId: msg.twId, login: msg.login, ytId: msg.ytId, authorId: msg.authorId, enqueuedAt: Date.now() }, TTS_QUEUE_CAP);
+    if (!speaking) speakNext();
+  }
+
+  // What a text tap re-reads: the same line the phone speaks for that row
+  // live. Gold alert rows repeat the alert line; chat and Read-Out-Loud rows
+  // the "<name>, <body>" line ('' = nothing speakable).
+  function tapUtterance(msg) {
+    return emitCategory(msg) === 'financial'
+      ? formatUtterance(msg, TTS_EXTRA_CURSES, TTS_SAY_AS)
+      : readoutUtterance(msg, TTS_EXTRA_CURSES, TTS_SAY_AS);
+  }
+
+  // A text tap re-reads a line on demand (phone only). Not an emission: it
+  // never touches emitFloor / spokenIds and ignores the Gold/All mode, the chat
+  // age cap and the bot/link/command skips. Muted = silent. gold:true so it
+  // jumps ahead of queued chat and is exempt from the chat age drop; manual
+  // marks it for the speaker button; tapKey for the duplicate guard.
+  function speakTapped(msg, text, key) {
+    if (!window.speechSynthesis || ttsMuted || !text) return;
+    if (msg.deleted || msg.superseded) return;
+    if (tapSpeechBlocked(speechQueue, currentSpeech, key, TTS_QUEUE_CAP)) return;
+    speechQueue = enqueueSpeechItem(speechQueue, { text, gold: true, manual: true, tapKey: key, msg, twId: msg.twId, login: msg.login, ytId: msg.ytId, authorId: msg.authorId, enqueuedAt: Date.now() }, TTS_QUEUE_CAP);
+    startKeepalive();
     if (!speaking) speakNext();
   }
 
@@ -5200,21 +5365,68 @@ function pageHtml(myName, extraCurses, sayAs) {
     }
   }
 
+  // The "tap to turn on speech" hint: shown only while speech exists, is still
+  // locked and is not muted (a muted phone has nothing to unlock for).
+  const ttsUnlockHint = document.getElementById('tts-unlock');
+  function updateUnlockHint() {
+    ttsUnlockHint.style.display = (window.speechSynthesis && !ttsUnlocked && !ttsMuted) ? 'block' : 'none';
+  }
+
+  // Runs synchronously inside the first real tap (capture phase, before the
+  // tapped button's own handler). Releases the held queue; with nothing queued,
+  // a silent warm-up utterance is the speak() call iOS needs inside the tap.
+  function unlockSpeech(announce) {
+    if (ttsUnlocked || !window.speechSynthesis) return;
+    ttsUnlocked = true;
+    const TTS_HELD_MAX_AGE_MS = 120_000;
+    const heldNow = Date.now();
+    speechQueue = speechQueue.filter((it) => it.enqueuedAt == null || heldNow - it.enqueuedAt <= TTS_HELD_MAX_AGE_MS);
+    updateUnlockHint();
+    startKeepalive();
+    if (announce && !ttsMuted) {
+      speechQueue = enqueueSpeechItem(speechQueue, { text: 'speech on', gold: true, announce: true }, TTS_QUEUE_CAP);
+    }
+    if (!speaking) {
+      if (speechQueue.length) speakNext();
+      else if (!TTS_IS_ANDROID) {
+        speechQueue.push({ text: '', gold: true, announce: true, warmup: true });
+        speakNext();
+      }
+    }
+    ttsUnlockLine = currentSpeech;
+  }
+
   if (window.speechSynthesis) {
     updateSpeakToggleLabel();
     updateMuteToggleLabel();
     startKeepalive();
+    const unlockOnFirstTap = (ev) => {
+      const t = ev && ev.target;
+      const onHint = !!t && (t === ttsUnlockHint || (typeof t.closest === 'function' && !!t.closest('#tts-unlock')));
+      unlockSpeech(onHint);
+      document.removeEventListener('click', unlockOnFirstTap, true);
+    };
+    document.addEventListener('click', unlockOnFirstTap, true);
     muteToggle.addEventListener('click', () => {
       ttsMuted = !ttsMuted;
       try { localStorage.setItem(TTS_MUTE_KEY, ttsMuted ? '1' : '0'); } catch {}
       updateMuteToggleLabel();
+      updateUnlockHint();
       if (ttsMuted) stopSpeaking(); // cancels the in-flight line and drops the queue
       startKeepalive(); // stopSpeaking clears it; the speaker button relies on it running
     });
     speakToggle.addEventListener('click', () => {
       // Only a chat or gold line being read counts as speaking; the mode
-      // announcement does not, so taps during it keep cycling.
-      if (speaking && currentSpeech && !currentSpeech.announce) { stopChatSpeech(); setTtsMode('gold', false); return; }
+      // announcement does not, so taps during it keep cycling. A text-tap
+      // re-read (manual) is stopped without touching the mode.
+      const unlockLine = ttsUnlockLine;
+      ttsUnlockLine = null;
+      if (speaking && currentSpeech && !currentSpeech.announce && currentSpeech !== unlockLine) {
+        const manual = currentSpeech.manual;
+        stopChatSpeech();
+        if (!manual) setTtsMode('gold', false);
+        return;
+      }
       setTtsMode(nextTtsMode(ttsMode), true);
     });
     document.addEventListener('visibilitychange', () => {
@@ -5224,6 +5436,7 @@ function pageHtml(myName, extraCurses, sayAs) {
     speakToggle.style.display = 'none';
     muteToggle.style.display = 'none';
   }
+  updateUnlockHint();
 
   function isNearTop() {
     return feed.scrollTop < 40;
@@ -5239,6 +5452,13 @@ function pageHtml(myName, extraCurses, sayAs) {
   }
 
   function renderTranslation(row, entry) {
+    // A pending request and an "already English" verdict show nothing; any earlier
+    // line (a retried "failed" label) is dropped.
+    if (entry.state === 'pending' || (entry.state === 'label' && entry.reason === 'same')) {
+      const old = rowXlate.get(row);
+      if (old) { old.remove(); rowXlate.delete(row); }
+      return;
+    }
     let line = rowXlate.get(row);
     if (!line) {
       line = document.createElement('div');
@@ -5253,7 +5473,7 @@ function pageHtml(myName, extraCurses, sayAs) {
       lab.textContent = 'translated';
       line.append(lab, document.createTextNode(entry.text));
     } else {
-      lab.textContent = translateLabel(entry.state === 'pending' ? 'translating' : entry.reason);
+      lab.textContent = translateLabel(entry.reason);
       line.append(lab);
     }
   }
@@ -5261,9 +5481,17 @@ function pageHtml(myName, extraCurses, sayAs) {
     const msg = rowMsg.get(row);
     if (!msg || msg.sys) return;
     const cached = translateCache.get(msg.id);
+    // Already English (cached verdict): every tap re-reads the row. No label, no network.
+    if (cached && cached.state === 'label' && cached.reason === 'same') { speakTapped(msg, tapUtterance(msg), 'o' + msg.id); return; }
+    // This row already shows its translation: a further tap reads the translation aloud.
+    if (cached && cached.state === 'done' && rowXlate.get(row)) { speakTapped(msg, translationUtterance(msg, cached.text, TTS_EXTRA_CURSES, TTS_SAY_AS), 'x' + msg.id); return; }
     // A settled failed/limit-hit entry retries on this tap; real results stay cached.
     if (rowXlate.get(row) && !translateRetryable(cached) && (!cached || cached.state !== 'pending')) return;
-    if (stripEmoteRanges(msg.text, msg.emotes, msg.gifs) === '') return;
+    if (stripEmoteRanges(msg.text, msg.emotes, msg.gifs) === '') {
+      // Nothing to translate. A gold alert row still has its spoken line.
+      if (emitCategory(msg) === 'financial') speakTapped(msg, tapUtterance(msg), 'o' + msg.id);
+      return;
+    }
     const text = translateRequestText(msg.text, msg.emotes, msg.gifs);
     let entry = cached;
     let carried = [];
@@ -5301,6 +5529,7 @@ function pageHtml(myName, extraCurses, sayAs) {
         }
         entry.rows = entry.rows.filter((rw) => rw.isConnected !== false);
         entry.rows.forEach((rw) => renderTranslation(rw, entry));
+        if (entry.state === 'label' && entry.reason === 'same') speakTapped(msg, tapUtterance(msg), 'o' + msg.id);
       })
       .catch(() => {
         entry.state = 'label';
@@ -5372,8 +5601,27 @@ function pageHtml(myName, extraCurses, sayAs) {
       clearTimeout(nickSaveTimer);
       nickSaveTimer = setTimeout(() => { nickSave.textContent = 'Save'; }, 1500);
     };
-    fetch('/nick?t=' + encodeURIComponent(token), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: sheetKey, nick: nickInput.value }) })
-      .then((res) => { done(res.ok); if (res.ok && nickInput.blur) nickInput.blur(); })
+    // The field opens holding the chatter's own name when no nickname is set
+    // (setNickField). That name is never stored as a nickname: typed or left
+    // as-is it means "no nickname", so with none set there is nothing to send.
+    const typed = nickInput.value;
+    // The prefill differs from the real name when that starts with @ or is cut
+    // to NICK_MAX_LEN, so an untouched field is compared against both.
+    const t = typed.trim();
+    const nick = sheetRealName !== '' && (t === sheetRealName || t === sheetPrefill) ? '' : typed;
+    if (nick.trim() === '' && !sheetHasNick) {
+      setNickField('');
+      if (nickInput.blur) nickInput.blur();
+      return;
+    }
+    fetch('/nick?t=' + encodeURIComponent(token), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key: sheetKey, nick }) })
+      .then((res) => {
+        done(res.ok);
+        if (!res.ok) return;
+        if (nickInput.blur) nickInput.blur();
+        // A cleared nickname: the 'nick' event skips a focused field, so put the own-name default back here.
+        if (nick.trim() === '') setNickField('');
+      })
       .catch(() => done(false));
   });
   // Registered first (and capture) so the release click of a long-press that
@@ -5451,7 +5699,10 @@ function pageHtml(myName, extraCurses, sayAs) {
     sheetKey = key;
     sheetHandle = msgs.length ? copyHandle(msgs[0].platform, msgs[0].login, msgs[0].user) : '';
     sheetCopy.classList.toggle('hidden', sheetHandle === '');
-    nickInput.value = msgs.length && msgs[0].nick ? msgs[0].nick : '';
+    sheetRealName = msgs.length ? String(msgs[0].user || '').trim() : '';
+    sheetPrefill = nickPrefill(sheetRealName);
+    setNickField(msgs.length && msgs[0].nick ? msgs[0].nick : '');
+    updateSheetFold();
     renderSheetStats();
     sheetBackdrop.classList.add('show');
     // Scroll-lock + focus (2026-10-12): the feed behind the backdrop must not
@@ -5463,9 +5714,22 @@ function pageHtml(myName, extraCurses, sayAs) {
     if (focusNick && nickInput.focus) nickInput.focus({ preventScroll: true });
     else if (sheetClose.focus) sheetClose.focus({ preventScroll: true });
   }
+  // The one writer of the nickname field. No nickname => the chatter's own
+  // name (sheetPrefill), dimmed until the first edit so it never reads as a
+  // saved nickname.
+  function setNickField(nick) {
+    sheetHasNick = Boolean(nick);
+    nickInput.value = nick || sheetPrefill;
+    if (!nick && sheetPrefill) nickInput.classList.add('prefill');
+    else nickInput.classList.remove('prefill');
+  }
+  nickInput.addEventListener('input', () => { nickInput.classList.remove('prefill'); });
   function closeSheet() {
     sheetKey = null;
     sheetHandle = '';
+    sheetRealName = '';
+    sheetPrefill = '';
+    sheetHasNick = false;
     sheetStatsText.textContent = '';
     sheetStatsText.title = '';
     sheetBackdrop.classList.remove('show');
@@ -5491,6 +5755,85 @@ function pageHtml(myName, extraCurses, sayAs) {
     });
   });
 
+  // Bot-row fold, DOM half. A fold is ONE feed child:
+  //   div.botfold > button.botfold-head + div.botfold-body (the real rows,
+  //   newest first like the feed itself).
+  // Only a fold sitting at the very top of the feed takes new rows, so a fold
+  // never reaches across a non-bot row. Rows keep working inside it: marks and
+  // nickname relabels find them by selector, taps by closest('.msg'). A fold
+  // counts as one row against MAX_ROWS and holds at most BOT_FOLD_BODY_MAX
+  // rows. Classes go through classList (not className) on purpose: isFold
+  // reads classList.
+  const foldState = new WeakMap(); // fold element -> { head, body, names, count }
+  function isFold(el) { return Boolean(el && el.classList && el.classList.contains('botfold')); }
+  function rowFolds(msg) { return botFoldOn && botFoldReason(msg, botFoldUsers) !== null; }
+  function newFold() {
+    const fold = document.createElement('div');
+    fold.classList.add('botfold');
+    const head = document.createElement('button');
+    head.type = 'button';
+    head.classList.add('botfold-head');
+    const body = document.createElement('div');
+    body.classList.add('botfold-body');
+    fold.append(head, body);
+    foldState.set(fold, { head, body, names: [], count: 0 });
+    head.addEventListener('click', () => { fold.classList.toggle('open'); });
+    return fold;
+  }
+  function foldAdd(fold, row, name) {
+    const st = foldState.get(fold);
+    st.body.insertBefore(row, st.body.firstChild);
+    while (st.body.childElementCount > BOT_FOLD_BODY_MAX) st.body.removeChild(st.body.lastChild);
+    st.count++;
+    const at = st.names.indexOf(name);
+    if (at !== -1) st.names.splice(at, 1);
+    st.names.unshift(name);
+    st.head.textContent = botFoldLabel(st.names, st.count);
+  }
+  // Puts one built row at the top of the feed, folded or plain. Returns the
+  // element the feed just grew by, or null when a closed fold only changed
+  // its label (nothing moved on screen).
+  function insertTop(row, msg) {
+    if (!rowFolds(msg)) { feed.insertBefore(row, feed.firstChild); return row; }
+    let fold = feed.firstChild;
+    const fresh = !isFold(fold);
+    if (fresh) { fold = newFold(); feed.insertBefore(fold, feed.firstChild); }
+    foldAdd(fold, row, msg.nick || msg.user || msg.login || '');
+    if (fresh) return fold;
+    return fold.classList.contains('open') ? row : null;
+  }
+  // Rebuilds the fold structure in place after the switch or the marked-bot
+  // list changes. Row order never changes; open folds come back closed.
+  function refoldFeed() {
+    const rows = [];
+    for (const el of Array.from(feed.children)) {
+      if (isFold(el)) { for (const r of Array.from(foldState.get(el).body.children)) rows.push(r); }
+      else rows.push(el);
+    }
+    while (feed.firstChild) feed.removeChild(feed.firstChild);
+    for (let i = rows.length - 1; i >= 0; i--) insertTop(rows[i], rowMsg.get(rows[i]));
+    while (feed.childElementCount > MAX_ROWS) feed.removeChild(feed.lastChild);
+    if (!paused) feed.scrollTop = 0;
+  }
+  // Name-sheet "mark as bot" button. Hidden for a listed bot (already folded
+  // by name). Marking someone while the switch is off turns the switch on,
+  // otherwise the tap would look like it did nothing.
+  function updateSheetFold() {
+    const msgs = sheetKey === null ? [] : msgStore.forKey(sheetKey);
+    const listed = msgs.length > 0 && (isListedBotName(msgs[0].login) || isListedBotName(msgs[0].user));
+    if (sheetKey === null || listed) sheetFold.classList.add('hidden');
+    else sheetFold.classList.remove('hidden');
+    sheetFold.textContent = sheetKey !== null && botFoldUsers.includes(sheetKey) ? '🤖 Not a bot' : '🤖 Mark as bot';
+  }
+  sheetFold.addEventListener('click', () => {
+    if (sheetKey === null) return;
+    botFoldUsers = toggleBotFoldUser(botFoldUsers, sheetKey);
+    localStorage.setItem(BOT_FOLD_USERS_KEY, JSON.stringify(botFoldUsers));
+    if (botFoldUsers.includes(sheetKey) && !botFoldOn) setBotFold(true);
+    else refoldFeed();
+    updateSheetFold();
+  });
+
   function addRow(msg) {
     const row = buildRow(msg, { myName: MY_NAME, roleClass, doc: document, mention: true, gifsEnabled });
     if (!row) return; // superseded gigantify candidate — never inserted, see buildRow
@@ -5501,14 +5844,18 @@ function pageHtml(myName, extraCurses, sayAs) {
     // between the sys and non-sys branches (the insert/scroll/pill block was
     // byte-for-byte identical in both).
     if (msg.sys === 'raid') fireEmission(msg, [80, 40, 80]);
-    feed.insertBefore(row, feed.firstChild);
+    const folded = rowFolds(msg);
+    const grew = insertTop(row, msg);
     while (feed.childElementCount > MAX_ROWS) feed.removeChild(feed.lastChild);
     if (!paused) {
       feed.scrollTop = 0;
     } else {
-      feed.scrollTop += row.offsetHeight; // keep the content the viewer is reading from jumping
-      unseenCount++;
-      updatePill();
+      if (grew) feed.scrollTop += grew.offsetHeight; // keep the content the viewer is reading from jumping
+      // A folded bot row is not "new" for the pill: it is the kind of row the viewer chose not to watch.
+      if (!folded) {
+        unseenCount++;
+        updatePill();
+      }
     }
     // member_gift_received excluded from 'financial' by emitCategory: a 20-gift
     // bomb arrives as one member_gift (buzzes+speaks) plus up to 20 redemption
@@ -5521,10 +5868,13 @@ function pageHtml(myName, extraCurses, sayAs) {
   // clobbers a 'flash-gold' class added independently by maybeFlashGold —
   // the two live on the same element but are driven by unrelated state
   // (chat liveness vs. a count going up) and must not fight each other.
-  function setChipLiveness(el, ageMs) {
+  // Priority: never seen (grey) > stale (red) > warn (yellow) > offline (grey)
+  // > live (green). live is true | false | null/undefined; only false means
+  // offline, anything else counts as live. No class = the default grey dot.
+  function setChipLiveness(el, ageMs, live) {
     el.classList.remove('live', 'warn', 'stale');
     if (ageMs == null) return;
-    if (ageMs < CHIP_WARN_MS) el.classList.add('live');
+    if (ageMs < CHIP_WARN_MS) { if (live !== false) el.classList.add('live'); }
     else if (ageMs < CHIP_STALE_MS) el.classList.add('warn');
     else el.classList.add('stale');
   }
@@ -5621,13 +5971,15 @@ function pageHtml(myName, extraCurses, sayAs) {
   setInterval(renderReactions, REACTIONS_TICK_MS);
 
   function renderStatus(status) {
-    setChipLiveness(chipTw, status.tw);
-    setChipLiveness(chipYt, status.yt);
+    const live = status.live || {}; // absent on an old Durable Object mid-rollover: treated as live
+    setChipLiveness(chipTw, status.tw, live.tw);
+    setChipLiveness(chipYt, status.yt, live.yt);
     const counts = status.counts || {};
     maybeFlashGold('tw', chipTw, counts.twFollowers && counts.twFollowers.v);
     maybeFlashGold('yt', chipYt, counts.ytLikes && counts.ytLikes.v);
     renderCount(countTw, counts.twViewers, counts.twFollowers, '☆');
     renderCount(countYt, counts.ytViewers, counts.ytLikes);
+    // ytLive = YouTube connection fresh; unrelated to status.live.yt (channel live).
     const ytLive = status.yt != null && status.yt < CHIP_STALE_MS;
     // Red = aged past CHIP_STALE_MS (null = never seen, gray, not red). Set
     // once on the red edge, cleared on green; a reconnect does NOT reset it,
@@ -5638,10 +5990,25 @@ function pageHtml(myName, extraCurses, sayAs) {
       ytStaleSince = null;
     }
     ingestReactions(status.reactions, ytLive);
+    feedAlarmMsg = feedAlarmText(status, CHIP_STALE_MS);
+    updateFeedAlarm();
+  }
+
+  // Feed-down banner: the same condition that turns a chip red, made hard to
+  // miss. Silent by design (no buzz, no speech). Never shown under #banner: a
+  // dropped stream means the ages are unknown, not that a feed is down, so
+  // showBanner also forgets the last text and the next status frame decides.
+  function updateFeedAlarm() {
+    const show = feedAlarmMsg !== '' && !bannerEl.classList.contains('show');
+    feedAlarmEl.textContent = show ? feedAlarmMsg : '';
+    if (show) feedAlarmEl.classList.add('show');
+    else feedAlarmEl.classList.remove('show');
   }
 
   function showBanner() {
     bannerEl.classList.add('show');
+    feedAlarmMsg = '';
+    updateFeedAlarm();
     if (window.speechSynthesis) stopSpeaking();
   }
   function hideBanner() {
@@ -5813,7 +6180,8 @@ function pageHtml(myName, extraCurses, sayAs) {
             setTtsMode(next, false);
             addRow({ sys: 'ttscmd', text: 'TTS ' + next + ' by ' + (msg.user || msg.login || 'mod'), ts: Date.now() });
           }
-          if (ttsMode === 'all' && window.speechSynthesis && !msg.kind && !msg.sys && !msg.readAloud) {
+          // rowFolds: a chatter marked as a bot is not read out while the fold is on (listed bots never are).
+          if (ttsMode === 'all' && window.speechSynthesis && !msg.kind && !msg.sys && !msg.readAloud && !rowFolds(msg)) {
             const why = chatSpeakSkipReason(msg, { myName: MY_NAME, now: Date.now(), maxAgeMs: TTS_CHAT_MAX_AGE_MS });
             if (why === null && msg.id > emitFloor) {
               emitFloor = msg.id;
@@ -5870,7 +6238,8 @@ function pageHtml(myName, extraCurses, sayAs) {
         msgStore.applyNick(key, n.nick);
         const sel = (key.startsWith('tw:') ? '[data-login="' : '[data-ytauthor="') + CSS.escape(id) + '"]';
         document.querySelectorAll('#feed ' + sel + ', #sheetList ' + sel).forEach((row) => relabelRow(row, n.nick));
-        if (sheetKey === key && document.activeElement !== nickInput) nickInput.value = n.nick || '';
+        if (sheetKey === key && document.activeElement !== nickInput) setNickField(n.nick || '');
+        else if (sheetKey === key) sheetHasNick = Boolean(n.nick);
       } catch (err) { reportClientError({ message: clientErrorMessage(err), source: 'sse-nick' }); }
     });
     // Transient live-only mark (delete/timeout/ban) — see markDeleted in worker.js.
@@ -5965,6 +6334,7 @@ function pageHtml(myName, extraCurses, sayAs) {
     updateStaleIndicator();
   }, WATCHDOG_POLL_MS);
 
+
   function showTokenPrompt() {
     tokenInput.value = '';
     tokenPromptEl.classList.add('show');
@@ -5982,6 +6352,7 @@ function pageHtml(myName, extraCurses, sayAs) {
   tokenSubmit.addEventListener('click', () => {
     const v = tokenInput.value.trim();
     if (v) applyToken(v);
+    else if (token) hideTokenPrompt();
   });
   tokenInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') tokenSubmit.click();
@@ -6134,29 +6505,8 @@ function pageHtml(myName, extraCurses, sayAs) {
     });
   }
 
-  // TTS hardening A — any-gesture one-time audio unlock. If the toggle is
-  // persisted 'on', a page (re)load / iOS background revival calls no speak()
-  // inside a user gesture, so iOS leaves speechSynthesis gated behind a toggle
-  // that already reads on. The first tap/click after load fires a silent
-  // utterance inside the gesture to unlock, then removes itself. Harmless when
-  // the toggle is off (nothing enqueued) and idempotent (runs once).
-  let ttsUnlocked = false;
-  function unlockTts() {
-    if (ttsUnlocked) return;
-    ttsUnlocked = true;
-    document.removeEventListener('click', unlockTts);
-    document.removeEventListener('touchstart', unlockTts);
-    if (window.speechSynthesis) {
-      try {
-        window.speechSynthesis.resume();
-        const u = new SpeechSynthesisUtterance('');
-        u.volume = 0;
-        window.speechSynthesis.speak(u);
-      } catch {}
-    }
-  }
-  document.addEventListener('click', unlockTts);
-  document.addEventListener('touchstart', unlockTts, { passive: true });
+  // Speech unlock (replaces the old unlockTts hardening A): see unlockSpeech
+  // and the capture-phase click listener next to the TTS state.
 
   // Persist emit state (floor / spokenIds) and flush the feed cursor when
   // the page is hidden or unloaded so a hard reload resumes the speak-once
@@ -6293,6 +6643,7 @@ ${cleanSpokenMentions}
 ${stripControlChars}
 ${stripUrls}
 ${collapseRepeatedChars}
+${cleanSpokenNumbers}
 ${sanitizeSpokenBody}
 ${formatUtterance}
 ${formatOverlayUtterance}

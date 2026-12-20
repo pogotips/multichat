@@ -26,12 +26,16 @@ const REAL_PATTERNS = path.join(REPO_ROOT, 'tools', 'oss-forbidden-patterns.sh')
 // Skipped when the private forbidden-patterns list (tools/oss-forbidden-patterns.sh, never published) is absent — e.g. in a clone of the public repo.
 const HAS_PATTERNS = existsSync(REAL_PATTERNS);
 const REAL_LEAK_CHECK = path.join(REPO_ROOT, 'tools', 'oss-filename-leak-check.mjs');
+const REAL_STRIP = path.join(REPO_ROOT, 'tools', 'strip-private-regions.mjs');
 
 // FORBIDDEN literals are built at runtime: this file is exempt from the publish
 // sweep gates but is still published, so it must not carry them itself.
 const TERM = ['te', 'rm@'].join('');
 const IP = ['192.', '168.1.1'].join('');
 const WORD_A = ['v', 'id'].join('');
+// Marker and the private feature word, built at runtime for the same reason.
+const MARK = ['oss', 'strip'].join('-');
+const FEATURE_WORD = ['pa', 'nel'].join('');
 
 let tmpDirs = [];
 function makeTmpDir(prefix) {
@@ -53,6 +57,7 @@ function makeFakeSrc({ files = {}, dirty = false } = {}) {
   copyFileSync(REAL_SCRIPT, path.join(src, 'tools', 'publish-oss.sh'));
   copyFileSync(REAL_PATTERNS, path.join(src, 'tools', 'oss-forbidden-patterns.sh'));
   copyFileSync(REAL_LEAK_CHECK, path.join(src, 'tools', 'oss-filename-leak-check.mjs'));
+  copyFileSync(REAL_STRIP, path.join(src, 'tools', 'strip-private-regions.mjs'));
   writeFileSync(path.join(src, '.oss-exclude'), '.git\nnode_modules\ntools/oss-forbidden-patterns.sh\n', 'utf8');
   writeFileSync(path.join(src, 'README.md'), '# fake\n', 'utf8');
   for (const [name, content] of Object.entries(files)) {
@@ -119,6 +124,46 @@ describe.skipIf(!HAS_PATTERNS)('publish-oss.sh --stage-only', () => {
 
   it('exits 1 on a forbidden whole-word hit', () => {
     const src = makeFakeSrc({ files: { 'notes.md': `ssh ${WORD_A} for logs\n` } });
+    const { home } = makeFakeHomeWithDst(['README.md']);
+
+    const result = runPublish(src, home, ['--stage-only']);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/forbidden/);
+  });
+
+  it('strips a marked region before the gates run: a forbidden string inside it does not trip', () => {
+    const src = makeFakeSrc({ files: { 'notes.md': `keep\n<!-- ${MARK}:start -->\ninternal host ${TERM}example at ${IP}\n<!-- ${MARK}:end -->\n` } });
+    const { home, dst } = makeFakeHomeWithDst(['README.md']);
+
+    const result = runPublish(src, home, ['--stage-only']);
+
+    expect(result.status).toBe(0);
+    expect(git(dst, ['status', '--porcelain'])).toBe('');
+  });
+
+  it('exits 1 on an unclosed region, $DST untouched', () => {
+    const src = makeFakeSrc({ files: { 'notes.md': `keep\n<!-- ${MARK}:start -->\nrest\n` } });
+    const { home, dst } = makeFakeHomeWithDst(['README.md']);
+
+    const result = runPublish(src, home, ['--stage-only']);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('strip step failed');
+    expect(git(dst, ['status', '--porcelain'])).toBe('');
+  });
+
+  it('exits 1 on nested regions', () => {
+    const src = makeFakeSrc({ files: { 'notes.md': `<!-- ${MARK}:start -->\n<!-- ${MARK}:start -->\n<!-- ${MARK}:end -->\n<!-- ${MARK}:end -->\n` } });
+    const { home } = makeFakeHomeWithDst(['README.md']);
+
+    const result = runPublish(src, home, ['--stage-only']);
+
+    expect(result.status).toBe(1);
+  });
+
+  it('exits 1 when the private feature word survives the strip', () => {
+    const src = makeFakeSrc({ files: { 'notes.md': `the ${FEATURE_WORD} lives here\n` } });
     const { home } = makeFakeHomeWithDst(['README.md']);
 
     const result = runPublish(src, home, ['--stage-only']);

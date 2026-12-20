@@ -1,7 +1,9 @@
 // Tap-to-translate cache rules in the real PWA script (vm page driver):
-// only a real translation and "already English" stick; a failed or limit-hit
-// tap retries on the next tap; a tap while "translating…" is in flight does
-// not send a second request.
+// only a real translation and the "already English" verdict stick (the latter
+// shows no label: a tap re-reads the row instead); a failed or limit-hit
+// tap retries on the next tap (the old label is cleared while the retry is in
+// flight); a tap while a request is in flight shows nothing and does not send
+// a second request.
 import { describe, it, expect } from 'vitest';
 import worker from '../src/worker.js';
 import { translateRetryable } from '../src/lib.js';
@@ -67,6 +69,19 @@ describe('PWA tap-to-translate caching', () => {
     expect(label()).toContain('hello friend');
   });
 
+  it('a retried failed label is cleared while the retry is in flight', async () => {
+    const { f, row, tap } = await setup([{ ok: false, reason: 'failed' }, 'hang']);
+    await tap();
+    expect(row.children.some((c) => c.className === 'xlate')).toBe(true);
+    await tap();
+    expect(f.calls).toHaveLength(2);
+    expect(row.children.some((c) => c.className === 'xlate')).toBe(false);
+    expect(row.children.some((c) => (c.textContent ?? c.text ?? '').includes('failed'))).toBe(false);
+    f.gates[0]({ ok: true, json: () => Promise.resolve({ ok: true, text: 'hello friend' }) });
+    await flush();
+    expect(row.children[row.children.length - 1].textContent).toContain('hello friend');
+  });
+
   it('a rejected fetch also retries', async () => {
     const { f, tap, label } = await setup(['reject', { ok: true, text: 'hello friend' }]);
     await tap();
@@ -94,21 +109,24 @@ describe('PWA tap-to-translate caching', () => {
     expect(label()).toContain('hello friend');
   });
 
-  it('"already English" is cached: re-tap is zero extra network', async () => {
-    const { f, tap, label } = await setup([{ ok: true, same: true }]);
+  it('"already English" is cached: re-tap is zero extra network and shows no label', async () => {
+    const { f, row, tap } = await setup([{ ok: true, same: true }]);
     await tap();
     await tap();
     expect(f.calls).toHaveLength(1);
-    expect(label()).toContain('already English');
+    const texts = row.children.map((c) => c.textContent ?? c.text ?? '');
+    expect(texts.some((t) => t.includes('already English'))).toBe(false);
+    expect(texts.some((t) => t.includes('translating'))).toBe(false);
   });
 
   it('double tap while in flight sends one request', async () => {
-    const { f, tap, label } = await setup(['hang']);
+    const { f, row, tap, label } = await setup(['hang']);
     await tap();
     await tap();
     await tap();
     expect(f.calls).toHaveLength(1);
-    expect(label()).toContain('translating');
+    expect(row.children.some((c) => c.className === 'xlate')).toBe(false);
+    expect(row.children.some((c) => (c.textContent ?? c.text ?? '').includes('translating'))).toBe(false);
     f.gates[0]({ ok: true, json: () => Promise.resolve({ ok: true, text: 'hello friend' }) });
     await flush();
     expect(label()).toContain('hello friend');

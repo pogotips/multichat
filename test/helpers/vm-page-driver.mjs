@@ -20,6 +20,8 @@ class FakeClassList {
 class FakeTextNode {
   constructor(text) { this.nodeType = 'text'; this.text = text; this.textContent = text; }
 }
+// Parent links live outside the element so JSON.stringify(element) stays acyclic.
+const PARENTS = new WeakMap();
 class FakeElement {
   constructor(tag) {
     this.tagName = tag;
@@ -44,17 +46,21 @@ class FakeElement {
   get childElementCount() { return this.children.length; }
   set textContent(v) { this.children = [new FakeTextNode(v)]; }
   get textContent() { return this.children.map((c) => c.text ?? c.textContent ?? '').join(''); }
-  append(...items) { for (const it of items) this.children.push(typeof it === 'string' ? new FakeTextNode(it) : it); }
-  appendChild(el) { this.children.push(el); return el; }
+  append(...items) { for (const it of items) { const n = typeof it === 'string' ? new FakeTextNode(it) : it; PARENTS.set(n, this); this.children.push(n); } }
+  appendChild(el) { PARENTS.set(el, this); this.children.push(el); return el; }
   insertBefore(el, ref) {
     const idx = ref ? this.children.indexOf(ref) : -1;
+    PARENTS.set(el, this);
     if (idx === -1) this.children.unshift(el); else this.children.splice(idx, 0, el);
     return el;
   }
+  remove() { const p = PARENTS.get(this); if (p) p.removeChild(this); PARENTS.delete(this); }
   removeChild(el) { this.children = this.children.filter((c) => c !== el); return el; }
   addEventListener(type, handler) { (this._listeners ??= {})[type] = handler; }
-  click() { this._listeners?.click?.(); }
-  setAttribute() {}
+  click(ev) { this._listeners?.click?.(ev ?? { target: this }); }
+  focus() {}
+  setAttribute(k, v) { (this.attrs ??= {})[k] = String(v); }
+  getAttribute(k) { return this.attrs?.[k] ?? null; }
   querySelector() { return null; }
   querySelectorAll() { return []; } // mark path: no row matching in the fake DOM, but must not throw
   get offsetHeight() { return 0; }
@@ -102,6 +108,11 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
     // Extra sandbox globals (e.g. the vitest SSR import binding an interpolated
     // worker.js helper still references when run unbundled).
     extraGlobals = {},
+    // The PWA holds all speech until the first tap (iOS unlock). Default: the
+    // driver performs that tap at boot and swallows the silent warm-up so
+    // existing speech assertions see an already-unlocked page. speechLocked:
+    // true boots the page still locked.
+    speechLocked = false,
   } = opts;
   FakeEventSource.lastInstance = null;
   FakeEventSource.instances = [];
@@ -133,7 +144,7 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
     removeEventListener: unrecord(documentListeners),
     visibilityState: 'visible',
     documentElement: { style: {} },
-    body: { style: {} },
+    body: { style: {}, classList: new FakeClassList() }, // classList: openSheet adds 'sheet-open'
     querySelectorAll: () => [],
   };
   const sentBeacons = [];
@@ -197,13 +208,25 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
   vm.createContext(sandbox);
   vm.runInContext(scriptSrc, sandbox, { filename: 'driven-page-script.js' });
 
-  if (!FakeEventSource.lastInstance) {
+  if (!FakeEventSource.lastInstance && !opts.allowNoSocket) {
     throw new Error('EventSource was never constructed — connect() did not run');
   }
   // Always the CURRENT socket: a reconnect driven via fireError()+runTimers()
   // constructs a new one, and fire/fireEvent/getConnectUrl must follow it the
   // way the page's own `es` binding does. Single-socket tests are unaffected.
   const es = () => FakeEventSource.lastInstance;
+  const dispatchDocument = dispatch(documentListeners);
+  if (speechSynthesisImpl && !speechLocked) {
+    // The warm-up utterance never reaches the test's fake synth: speak() is
+    // intercepted for the duration of the unlock click, its onend is fired by
+    // hand (as a real engine would), and its stall timer is dropped from the log.
+    const realSpeak = speechSynthesisImpl.speak;
+    const warmups = [];
+    speechSynthesisImpl.speak = (u) => { warmups.push(u); };
+    try { dispatchDocument('click', { target: null }); } finally { speechSynthesisImpl.speak = realSpeak; }
+    for (const u of warmups) if (u.onend) u.onend();
+    timerLog.length = 0;
+  }
   return {
     feed,
     sentBeacons,
@@ -246,8 +269,15 @@ export function driveClientScriptSession(scriptSrc, opts = {}) {
     // Returns the number of handlers that ran, so "not fired" and "not wired"
     // stay distinguishable (same contract as fireEvent).
     dispatchWindow: dispatch(windowListeners),
-    dispatchDocument: dispatch(documentListeners),
+    dispatchDocument,
+    // A document-level click with a chosen target (capture-phase listeners and
+    // all other document click listeners run, in registration order).
+    clickDocument: (target = null) => dispatchDocument('click', { target }),
     setVisibility: (state) => { fakeDocument.visibilityState = state; },
+    // Evaluates one expression in the page's own sandbox (its top-level
+    // function declarations are in scope), so a test can call an interpolated
+    // helper exactly as the page would. Returns the raw result.
+    run: (code) => vm.runInContext(code, sandbox, { filename: 'driven-page-eval.js' }),
   };
 }
 

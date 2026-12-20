@@ -3,9 +3,32 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  bumpCount, appendCapture, summarizeUnknownRenderers,
+  bumpCount, appendCapture, summarizeUnknownRenderers, isIgnoredUnknown, shouldCaptureUnknown, POLL_UPDATE_CAPTURE_MAX,
   UNKNOWN_RENDERER_KEYS_MAX, UNKNOWN_RENDERER_KEY_MAX_LEN, UNKNOWN_RENDERER_OVERFLOW_KEY,
 } from '../capture.mjs';
+
+describe('isIgnoredUnknown', () => {
+  // Shape from a real capture (2026-12-19 stream), trimmed to the fields read.
+  const widget = (type) => ({
+    rendererType: 'unknownAction',
+    unknownType: 'updateOrAddInteractivityWidgetAction',
+    raw: { clickTrackingParams: 'x', updateOrAddInteractivityWidgetAction: { widgetRenderer: { interactivityWidgetRenderer: { type } } } },
+  });
+
+  it('ignores the gift pop-up widget', () => {
+    expect(isIgnoredUnknown(widget('INTERACTIVITY_WIDGET_TYPE_GIFT'))).toBe(true);
+  });
+
+  it('keeps any other widget type as unknown', () => {
+    expect(isIgnoredUnknown(widget('INTERACTIVITY_WIDGET_TYPE_POLL'))).toBe(false);
+  });
+
+  it('keeps other unknown actions and malformed items', () => {
+    expect(isIgnoredUnknown({ rendererType: 'unknownAction', unknownType: 'addBannerToLiveChatCommand', raw: {} })).toBe(false);
+    expect(isIgnoredUnknown({ rendererType: 'unknownAction', unknownType: 'updateOrAddInteractivityWidgetAction', raw: null })).toBe(false);
+    expect(isIgnoredUnknown(undefined)).toBe(false);
+  });
+});
 
 describe('bumpCount', () => {
   it('starts a type at 1', () => {
@@ -155,5 +178,22 @@ describe('summarizeUnknownRenderers', () => {
 describe('bumpCount: prototype-named types', () => {
   it("counts a type named 'constructor' from 0", () => {
     expect(bumpCount({}, 'constructor')).toEqual({ constructor: 1 });
+  });
+});
+
+describe('shouldCaptureUnknown', () => {
+  const POLL = 'updateLiveChatPollAction';
+  it('captures the poll type at count 1 and at the cap', () => {
+    expect(shouldCaptureUnknown(POLL, 1)).toBe(true);
+    expect(shouldCaptureUnknown(POLL, POLL_UPDATE_CAPTURE_MAX)).toBe(true);
+  });
+  it('stops capturing the poll type past the cap', () => {
+    expect(shouldCaptureUnknown(POLL, POLL_UPDATE_CAPTURE_MAX + 1)).toBe(false);
+  });
+  it('never limits other types', () => {
+    expect(shouldCaptureUnknown('someOtherAction', 9999)).toBe(true);
+  });
+  it('captures the poll type when the count is undefined', () => {
+    expect(shouldCaptureUnknown(POLL, undefined)).toBe(true);
   });
 });

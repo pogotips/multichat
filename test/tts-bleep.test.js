@@ -37,7 +37,7 @@ describe('cursing names', () => {
   it('speaks as someone', () => {
     expect(spokenNameFor('Sh1tLord99')).toBe('someone');
     expect(spokenNameFor('FuckFace')).toBe('someone');
-    expect(spokenNameFor('Jon_123')).toBe('Jon');
+    expect(spokenNameFor('Sam_123')).toBe('Sam');
     expect(cleanSpokenMentions('@FuckFace lol')).toBe('someone lol');
   });
 });

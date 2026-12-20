@@ -117,7 +117,7 @@ describe('formatChatUtterance', () => {
     expect(out).not.toContain('Kappa');
   });
   it('caps body at 200 chars', () => {
-    const out = formatChatUtterance(base({ text: 'a'.repeat(500) }));
+    const out = formatChatUtterance(base({ text: 'ab'.repeat(250) }));
     expect(out.length).toBeLessThanOrEqual(TTS_CHAT_TEXT_MAX + 40);
     expect(out.split(', ').slice(1).join(', ').length).toBe(TTS_CHAT_TEXT_MAX);
   });
@@ -130,7 +130,7 @@ describe('cleanSpokenMentions', () => {
     ['mail me a@b.com', 'mail me a@b.com'],
     ['@x9z8 hey', 'someone hey'],
     ['no mentions here', 'no mentions here'],
-    ['@Jon_123, @AIRBRAKE_88', 'Jon, AIRBRAKE'],
+    ['@Sam_123, @AIRBRAKE_88', 'Sam, AIRBRAKE'],
   ])('%s -> %s', (input, expected) => {
     expect(cleanSpokenMentions(input)).toBe(expected);
   });

@@ -9,7 +9,7 @@ export const CAPTURE_DIR = '/app/capture';
 export const CAPTURE_FILE = 'unknown-renderers.jsonl';
 export const CAPTURE_MAX_BYTES = 5 * 1024 * 1024;
 // Reuses the same dir/cap as CAPTURE_FILE — log-only reaction-burst data,
-// same exhaust-not-archive treatment (see multichat/CLAUDE.md).
+// same exhaust-not-archive treatment (see docs/ARCHITECTURE.md).
 export const REACTIONS_CAPTURE_FILE = 'reactions.jsonl';
 // Raw redirect banners only (see redirect.mjs) — same dir/cap, exhaust-not-archive.
 export const REDIRECTS_CAPTURE_FILE = 'redirects.jsonl';
@@ -19,6 +19,24 @@ export const REDIRECTS_CAPTURE_FILE = 'redirects.jsonl';
 export const UNKNOWN_RENDERER_KEYS_MAX = 50;
 export const UNKNOWN_RENDERER_KEY_MAX_LEN = 64;
 export const UNKNOWN_RENDERER_OVERFLOW_KEY = '_other';
+
+// YouTube's 3-second gift pop-up animation. One arrives per gift alongside the
+// gift message the patch already turns into a yt_gift row, so it is a known
+// duplicate, not an unknown: skip the count and the capture. Gift type only —
+// any other widget type (a poll, say) must still surface as unknown.
+export function isIgnoredUnknown(item) {
+  return item?.rendererType === 'unknownAction'
+    && item.unknownType === 'updateOrAddInteractivityWidgetAction'
+    && item.raw?.updateOrAddInteractivityWidgetAction?.widgetRenderer?.interactivityWidgetRenderer?.type === 'INTERACTIVITY_WIDGET_TYPE_GIFT';
+}
+
+// A live poll re-sends its whole state (~3 KB) on every vote: 8,215 of them in
+// one stream (2026-12-19) filled and rotated the 5 MB capture file, pushing
+// rarer unknowns out. Keep counting every one, capture only the first few.
+export const POLL_UPDATE_CAPTURE_MAX = 5;
+export function shouldCaptureUnknown(type, count) {
+  return !(type === 'updateLiveChatPollAction' && count > POLL_UPDATE_CAPTURE_MAX);
+}
 
 export function bumpCount(counts, type) {
   let key = (typeof type === 'string' ? type : String(type)).slice(0, UNKNOWN_RENDERER_KEY_MAX_LEN);

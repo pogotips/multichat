@@ -34,7 +34,7 @@ import {
   formatIngestFailureLog, formatIngestErrorLog, isPayloadRejection,
 } from './retry-queue.mjs';
 import {
-  bumpCount, summarizeUnknownRenderers, appendCapture, CAPTURE_DIR, CAPTURE_FILE, CAPTURE_MAX_BYTES, REACTIONS_CAPTURE_FILE, REDIRECTS_CAPTURE_FILE,
+  bumpCount, isIgnoredUnknown, shouldCaptureUnknown, summarizeUnknownRenderers, appendCapture, CAPTURE_DIR, CAPTURE_FILE, CAPTURE_MAX_BYTES, REACTIONS_CAPTURE_FILE, REDIRECTS_CAPTURE_FILE,
   reactionCaptureLine, aggregateReactionBuckets, shouldPostReaction, reactionPostPayload, computeBuildId,
 } from './capture.mjs';
 import { classifyRedirectBanner, createBannerIdSet, sendRedirectGuarded } from './redirect.mjs';
@@ -44,7 +44,7 @@ import {
   parseChannelList, walkChannels, chooseAttach, decideChannelSwitch, formatDiscoveryLog,
 } from './rediscovery.mjs';
 import {
-  HEARTBEAT_INTERVAL_MS, REDISCOVERY_GATE_MS, resolveLiveness, selectWatchdogThreshold, watchdogTick, makeGuardedTick, describeErr, maskSecrets,
+  HEARTBEAT_INTERVAL_MS, REDISCOVERY_GATE_MS, resolveLiveness, selectWatchdogThreshold, watchdogTick, createQuietBackoff, makeGuardedTick, describeErr, maskSecrets,
 } from './watchdog.mjs';
 
 // Which code is running, computed once at boot (logged in poller_boot and poller_heartbeat).
@@ -216,7 +216,8 @@ let cycleGlobalEmojiRenders = 0;
 let lastChatAt = null;           // ms epoch of the last real chat item, across reconnects
 let liveChatSessionActive = false; // true only between a session's 'start' and 'end'
 let currentLiveChat = null;        // current run()'s LiveChat instance, for the watchdog's forced-reconnect
-let zeroStreak = 0;                // consecutive ungated heartbeat cycles with cycleFetched===0 while a session is active
+const quietBackoff = createQuietBackoff(); // zombie reconnects in a row that brought back no new message + the recovery age cap for the next run() only (watchdog.mjs quiet-chat backoff)
+let zeroStreak = 0;              // consecutive ungated heartbeat cycles with cycleFetched===0 while a session is active
 // Bumped on every 'start' — lets an in-flight rediscovery probe (up to 8s)
 // notice a session swap happened underneath it and discard its own result
 // instead of tearing down a session it was never actually measuring.
@@ -542,7 +543,7 @@ async function run() {
   // armedAt is set from the 'start' event, not here — that's the moment this
   // session actually establishes, before any chat items can arrive (the
   // library's first poll tick fires `interval` ms later).
-  let ephemeral = { armed: isReconnect, armedAt: null, recoveredCount: 0 };
+  let ephemeral = { armed: isReconnect, armedAt: null, recoveredCount: 0, ageCapMs: quietBackoff.takeRecoveryAgeCap() }; // one reconnect only
   let lastErrorMsg = null; // last error seen this session — routes the reconnect cadence
 
   liveChat.on('start', (liveId) => {
@@ -566,22 +567,25 @@ async function run() {
     // 'unknown' = an addChatItemAction whose item renderer we've never seen;
     // 'unknownAction' = a top-level action key we've never seen (see the
     // patch). Same capture sink for both — closes the gap for both classes.
+    if (isIgnoredUnknown(item)) return;
     if (item.rendererType === 'unknown' || item.rendererType === 'unknownAction') {
       bumpCount(unknownRendererCounts, item.unknownType);
-      try {
-        // 'unknown' item.raw is the renderer's own payload (item[key]) — wrap
-        // by key so the captured line matches the fixture convention used
-        // elsewhere (test/fixtures/*.json), copy-pasteable. 'unknownAction'
-        // item.raw is already the full action object (see the patch) —
-        // written unwrapped so every sibling key (e.g. clickTrackingParams)
-        // survives instead of being re-nested under a duplicate copy of the
-        // chosen key.
-        const captured = item.rendererType === 'unknownAction' ? item.raw : { [item.unknownType]: item.raw };
-        appendCapture(CAPTURE_PATH, captured);
-      } catch (err) {
-        // Disk full / unwritable dir: telemetry is best-effort, must never
-        // take the whole poller down over it.
-        console.error(`capture write failed: ${maskErr(err)}`);
+      if (shouldCaptureUnknown(item.unknownType, unknownRendererCounts[item.unknownType])) {
+        try {
+          // 'unknown' item.raw is the renderer's own payload (item[key]) — wrap
+          // by key so the captured line matches the fixture convention used
+          // elsewhere (test/fixtures/*.json), copy-pasteable. 'unknownAction'
+          // item.raw is already the full action object (see the patch) —
+          // written unwrapped so every sibling key (e.g. clickTrackingParams)
+          // survives instead of being re-nested under a duplicate copy of the
+          // chosen key.
+          const captured = item.rendererType === 'unknownAction' ? item.raw : { [item.unknownType]: item.raw };
+          appendCapture(CAPTURE_PATH, captured);
+        } catch (err) {
+          // Disk full / unwritable dir: telemetry is best-effort, must never
+          // take the whole poller down over it.
+          console.error(`capture write failed: ${maskErr(err)}`);
+        }
       }
       if (item.rendererType === 'unknownAction' && item.unknownType === 'addBannerToLiveChatCommand') {
         try {
@@ -650,6 +654,7 @@ async function run() {
     const msg = normalizeChatItem(item);
     cycleGlobalEmojiRenders += takeGlobalEmojiRenderCount();
     if (!msg) return;
+    quietBackoff.onMessage(); // a new message: the chat is not quiet, back to the 15 min threshold
     if (result.recovered) msg.recovered = true;
     post(msg);
   });
@@ -673,6 +678,9 @@ async function run() {
     // lastErrorMsg, which wouldn't carry a forced-stop reason like "zombie
     // watchdog: sustained fetched=0" or "too many consecutive errors".
     const endedVideoId = videoIdTracker.get();
+    // Quiet-chat backoff belongs to one unbroken run of zombie reconnects; any
+    // other end (errors, channel switch, new videoId) starts from 15 min again.
+    quietBackoff.onEnd(reason);
     videoIdTracker.onEnd(); // session's gone — stop spending quota on an ended stream's stats
     liveChatSessionActive = false; // idle until the next 'start' — zombie watchdog must not count offline silence
     // classification is a best-effort read of the same liveness signal the
@@ -831,7 +839,7 @@ function runWatchdogAndReset(liveness, watchdogThresholdMin) {
     // force a "reconnect" on a fixed cadence all night, every night, with no
     // stream up. probe spacing on fire is guaranteed independently
     // by rediscoveryGate (defined above), not by this zeroStreak bookkeeping.
-    const tick = watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled: WATCHDOG_LIVENESS_GATE });
+    const tick = watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled: WATCHDOG_LIVENESS_GATE, quietFires: quietBackoff.fires });
     zeroStreak = tick.zeroStreak;
     if (tick.fired) {
       // REFINEMENT 1: not_live rediscovery is expected, near-zero-cost in the
@@ -845,7 +853,10 @@ function runWatchdogAndReset(liveness, watchdogThresholdMin) {
         // but this must never surface as an unhandled rejection regardless.
         runRediscoveryProbe(liveness).catch((err) => console.error(`rediscovery probe failed: ${maskErr(err)}`));
       } else {
-        console.log(JSON.stringify({ ev: 'zombie_watchdog_reconnect', zeroStreakMin: watchdogThresholdMin, liveness }));
+        console.log(JSON.stringify({ ev: 'zombie_watchdog_reconnect', zeroStreakMin: watchdogThresholdMin, liveness, quietFires: quietBackoff.fires }));
+        // Replay the whole silent window on the reconnect (+1 min margin), then
+        // count this fire; the count resets on the first new message.
+        quietBackoff.onZombieFire(watchdogThresholdMin);
         currentLiveChat?.stop('zombie watchdog: sustained fetched=0');
       }
     }
@@ -877,7 +888,7 @@ function currentLiveness() {
 // here from the last liveness sample (resolveLiveness fails open to 'unknown').
 function watchdogOnCeiling() {
   const liveness = currentLiveness();
-  const { min } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness });
+  const { min } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness, quietFires: quietBackoff.fires });
   runWatchdogAndReset(liveness, min);
 }
 
@@ -897,7 +908,7 @@ async function heartbeatTick(ctx) {
   // propagates to guardTick afterwards; finally does not swallow it). The
   // try recomputes both from the fresh videos.list sample.
   let liveness = currentLiveness();
-  let { min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness });
+  let { min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness, quietFires: quietBackoff.fires });
   try {
     // Change 1: single videos.list call feeds both the topbar counts (below,
     // unchanged output — see ADD 5 in the plan doc) and the watchdog's
@@ -931,7 +942,7 @@ async function heartbeatTick(ctx) {
     // rediscovery cadence; live/unknown/gate_off all get the patient backstop
     // (gate_off uses the pre-audit legacy constant so the kill switch is a
     // true rollback).
-    ({ min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness }));
+    ({ min: watchdogThresholdMin } = selectWatchdogThreshold({ gateEnabled: WATCHDOG_LIVENESS_GATE, liveness, quietFires: quietBackoff.fires }));
 
     if (ctx.dropIfStale('post')) return;
     // `status` is the boolean `ok` from sendOnce; the log field keeps the name

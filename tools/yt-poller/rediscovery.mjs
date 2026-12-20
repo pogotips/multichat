@@ -240,7 +240,9 @@ export function selectChannel(candidates) {
 // A miss that is not a known "channel is simply not live" shape carries
 // `probe` (the reason) and `detail`, so a failed fetch (2026-12-02
 // HPE_HEADER_OVERFLOW outage) is visible in the log instead of looking like
-// "nobody is live". Behaviour is unchanged; this only adds fields.
+// "nobody is live". A reason-less miss is reported as `probe: 'unknown'`;
+// `detail` is capped at 160 chars on both paths. Behaviour is unchanged; this
+// only adds fields.
 export const NOT_LIVE_DETAIL_PATTERNS = [
   // youtube-chat dist/parser.js getOptionsFromLivePage: no canonical watch link.
   /^Live Stream was not found$/,
@@ -266,8 +268,8 @@ export async function walkChannels(channelIds, { probe, fetchState, apiKey, onWa
       const r = await probe(channelId);
       videoId = (r && r.videoId) || null;
       if (!videoId && classifyProbeMiss(r) === 'probe_failed') {
-        miss = { probe: r.reason };
-        if (r.detail) miss.detail = r.detail;
+        miss = { probe: r.reason || 'unknown' };
+        if (r.detail) miss.detail = String(r.detail).slice(0, 160);
       }
     } catch (err) {
       const msg = err?.message ?? String(err);

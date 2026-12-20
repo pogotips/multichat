@@ -18,7 +18,7 @@
 // configured) even though it shells out to wrangler and is noticeably
 // slower than the rest of the suite (~1s of a ~2s total run) -- unlike
 // test:gate, which needs a separate vitest config/pool and genuinely can't
-// run inline. Needs wrangler.jsonc present (gitignored, see CLAUDE.md Setup).
+// run inline. Needs wrangler.jsonc present (gitignored, see INSTALL.md).
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
@@ -183,13 +183,13 @@ describe('real wrangler-bundle overlay TTS queue (production-parity)', () => {
 // of esbuild's runtime helpers. This is comprehensive for the exact bug class
 // that shipped (any named local closure nested inside an interpolated
 // function) regardless of whether that helper is otherwise exercised by a
-// render-path test above — see the internal fast-follow list for what a full
-// per-helper EXECUTION sweep (actually calling each with valid args, not
-// just text-scanning) would still need beyond this.
+// render-path test above. The per-helper EXECUTION sweep (actually calling
+// each with valid args) is the INVOCATIONS block further down.
 const ESBUILD_RUNTIME_HELPERS = ['__name', '__publicField', '__decorateClass', '__esm', '__commonJS', '__export', '__toESM', '__require', '__privateGet', '__privateSet', '__privateAdd'];
 
 const PAGE_HELPERS = {
-  'https://x/#t=x': ['roleClass', 'emitCategory', 'isEmittable', 'resolveToken', 'cleanSpokenName', 'spokenCurseKey', 'isSpokenCurse', 'bleepSpokenText', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'formatUtterance', 'translateRequestText', 'translateLabel', 'markMatchesQueueItem', 'nextTtsMode', 'chatSpeakSkipReason', 'formatChatUtterance', 'readoutUtterance', 'enqueueSpeechItem', 'parseTtsCommand', 'applyTtsCommand', 'formatCount', 'pullPhase', 'versionMismatch', 'createPullGate', 'isClientStale', 'supersedeSocket', 'shouldSendClientError', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reconnectBackoffMs', 'shouldForceYtReconnect', 'createSeenIdGate', 'detectReplayGap', 'userKeyOf', 'createMessageStore', 'parseAmountNumber', 'splitAmountCurrency', 'summarizeGold', 'sheetStats', 'copyHandle', 'writeClipboard', 'stripEmoteRanges', 'stripControlChars', 'stripUrls', 'isTtsBotName', 'translateRetryable', 'readFeedCursor', 'createFeedCursor'],
+  'https://x/#t=x': ['roleClass', 'emitCategory', 'isEmittable', 'resolveToken', 'cleanSpokenName', 'spokenCurseKey', 'isSpokenCurse', 'bleepSpokenText', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'formatUtterance', 'translateRequestText', 'translateLabel', 'markMatchesQueueItem', 'nextTtsMode', 'chatSpeakSkipReason', 'formatChatUtterance', 'readoutUtterance', 'translationUtterance', 'tapSpeechBlocked', 'enqueueSpeechItem', 'parseTtsCommand', 'applyTtsCommand', 'formatCount', 'pullPhase', 'versionMismatch', 'createPullGate', 'isClientStale', 'supersedeSocket', 'shouldSendClientError', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reconnectBackoffMs', 'shouldForceYtReconnect', 'createSeenIdGate', 'detectReplayGap', 'userKeyOf', 'createMessageStore', 'parseAmountNumber', 'splitAmountCurrency', 'summarizeGold', 'sheetStats', 'copyHandle', 'writeClipboard', 'stripEmoteRanges', 'stripControlChars', 'stripUrls', 'isTtsBotName', 'translateRetryable', 'readFeedCursor', 'createFeedCursor', 'isListedBotName', 'botFoldReason', 'parseBotFoldUsers', 'toggleBotFoldUser', 'botFoldLabel', 'feedAlarmText', 'nickPrefill',
+],
   'https://x/overlay?t=y': ['roleClass', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow', 'reactionSpawnUnits', 'spawnReactionParticle', 'cleanSpokenName', 'spokenCurseKey', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'stripControlChars', 'stripUrls', 'collapseRepeatedChars', 'sanitizeSpokenBody', 'formatUtterance', 'formatOverlayUtterance', 'formatOverlayChatUtterance', 'enqueueCapped', 'supersedeSocket', 'markMatchesQueueItem', 'shouldSendClientError', 'reconnectBackoffMs', 'versionMismatch', 'overlayReloadDue', 'shouldForceYtReconnect'],
   'https://x/overlay/config?t=y': ['roleClass', 'isAllowedEmojiUrl', 'isAllowedGifUrl', 'renderGifToken', 'mergeAnnotations', 'appendWithMention', 'renderText', 'buildRow'],
 };
@@ -199,8 +199,10 @@ const PAGE_HELPERS = {
 // embed site only. OBS owns the overlay's lifecycle — a scene-switch reload
 // must keep getting zero ring rows (ARCHITECTURE "Replay tagging"), so the
 // overlay and overlay-config scripts must not even carry the helper text.
-const PWA_ONLY_HELPERS = ['readFeedCursor', 'createFeedCursor'];
-const PWA_ONLY_TOKENS = ['multichat-feed', 'RING_REPLAY_EVENT_ID', 'FEED_CURSOR_KEY'];
+const PWA_ONLY_HELPERS = ['readFeedCursor', 'createFeedCursor',
+];
+const PWA_ONLY_TOKENS = ['multichat-feed', 'RING_REPLAY_EVENT_ID', 'FEED_CURSOR_KEY',
+];
 describe('reload feed cursor is PWA-only: neither overlay page carries it', () => {
   it.each(['https://x/overlay?t=y', 'https://x/overlay/config?t=y'])('%s', async (url) => {
     const mod = await import(bundlePath);
@@ -320,6 +322,140 @@ describe('transitive check: an interpolated helper must not reference a lib.js/w
   );
 });
 
+// Execution sweep (FASTFOLLOW_BATCH item 7): the two sweeps above are static
+// text. This one CALLS each interpolated helper inside the vm sandbox, from the
+// real dry-run bundle's page script, with plausible arguments, and asserts it
+// does not throw (plus the return value where it is cheap to state). Catches a
+// helper that is individually fine as text but throws on real input in the
+// shipped bundle (e.g. a free identifier the page never defines).
+// `call` is a JS expression evaluated in the page; the result is JSON-compared
+// so values from the sandbox realm need no cross-realm handling.
+const INVOCATIONS = {
+  emitCategory: { call: "emitCategory({ kind: 'cheer' })", expected: 'financial' },
+  isEmittable: { call: "isEmittable({ kind: 'cheer', id: 5, ts: 1000 }, { floor: 1, spokenIds: new Set(), now: 1000 })", expected: true },
+  resolveToken: { call: "resolveToken({ fragmentToken: 'a', storedToken: null })", expected: { token: 'a', action: 'persist' } },
+  cleanSpokenName: { call: "cleanSpokenName('@Alice')", expected: 'Alice' },
+  spokenCurseKey: { call: "spokenCurseKey('f@ck')", expected: 'f*ck' },
+  isSpokenCurse: { call: "isSpokenCurse('hello', [])", expected: false },
+  bleepSpokenText: { call: "bleepSpokenText('hello world', [])", expected: 'hello world' },
+  isCurseName: { call: "isCurseName('Alice', [])", expected: false },
+  spokenNameFor: { call: "spokenNameFor('Alice', [])", expected: 'Alice' },
+  applySpokenWordMap: { call: "applySpokenWordMap('hi Word', { Word: 'wurd' })", expected: 'hi wurd' },
+  spokenSenderName: { call: "spokenSenderName('Alice', [], {})", expected: 'Alice' },
+  cleanSpokenMentions: { call: "cleanSpokenMentions('hey @Alice, ok', [], null)", expected: 'hey Alice, ok' },
+  formatUtterance: { call: "formatUtterance({ kind: 'cheer', user: 'Alice', amount: '5 bits' }, [], {})", expected: 'Alice, cheer, 5 bits' },
+  translateRequestText: { call: "translateRequestText('hello', [], [])", expected: 'hello' },
+  translateLabel: { call: "translateLabel('empty')", expected: 'nothing to translate' },
+  markMatchesQueueItem: { call: "markMatchesQueueItem({ action: 'delete', platform: 'tw', targetId: 'a' }, { twId: 'a' })", expected: true },
+  nextTtsMode: { call: "nextTtsMode('gold')", expected: 'all' },
+  chatSpeakSkipReason: { call: "chatSpeakSkipReason({ platform: 'tw', user: 'Alice', login: 'alice', text: 'hi', ts: 1000 }, { now: 1000, maxAgeMs: 20000, myName: 'me' })", expected: null },
+  formatChatUtterance: { call: "formatChatUtterance({ user: 'Alice', text: 'hi there' }, [], {})", expected: 'Alice, hi there' },
+  readoutUtterance: { call: "readoutUtterance({ user: 'Alice', text: 'hi there' }, [], {})", expected: 'Alice, hi there' },
+  translationUtterance: { call: "translationUtterance({ user: 'Alice' }, 'hello', [], {})", expected: 'Alice, hello' },
+  tapSpeechBlocked: { call: "tapSpeechBlocked([], null, 'k', 5)", expected: false },
+  enqueueSpeechItem: { call: "enqueueSpeechItem([], { gold: true }, 5)", expected: [{ gold: true }] },
+  parseTtsCommand: { call: "parseTtsCommand({ isMod: true, ts: 1000, text: '!tts off' }, { now: 1000, maxAgeMs: 5000 })", expected: 'off' },
+  applyTtsCommand: { call: "applyTtsCommand('off')", expected: 'gold' },
+  formatCount: { call: 'formatCount(1200)', expected: '1.2k' },
+  pullPhase: { call: 'pullPhase(100, 70)', expected: 'ready' },
+  versionMismatch: { call: "versionMismatch('a', 'b')", expected: true },
+  createPullGate: { call: '(() => { const g = createPullGate(); const t = g.start(); return [g.isCurrent(t), g.isCurrent(t + 1)]; })()', expected: [true, false] },
+  isClientStale: { call: 'isClientStale(0, 100, 50)', expected: true },
+  supersedeSocket: { call: '(() => { let c = 0; supersedeSocket({ close() { c++; } }); supersedeSocket(null); return c; })()', expected: 1 },
+  shouldSendClientError: { call: 'shouldSendClientError(1, 5)', expected: true },
+  reconnectBackoffMs: { call: 'reconnectBackoffMs(2)', expected: 4000 },
+  shouldForceYtReconnect: { call: 'shouldForceYtReconnect({ ytStaleSince: 0, lastFrameAt: 100000, lastForcedAt: null, now: 100000 }, { redMs: 60000, frameMs: 60000, capMs: 300000 })', expected: true },
+  createSeenIdGate: { call: '(() => { const g = createSeenIdGate(10); return [g.shouldRender(1), g.shouldRender(1)]; })()', expected: [true, false] },
+  detectReplayGap: { call: 'detectReplayGap(5, 10)', expected: true },
+  userKeyOf: { call: "userKeyOf({ platform: 'tw', login: 'alice' })", expected: 'tw:alice' },
+  createMessageStore: { call: "(() => { const s = createMessageStore(2); s.push({ platform: 'tw', login: 'a' }); s.push({ platform: 'tw', login: 'a' }); s.push({ platform: 'tw', login: 'b' }); return [s.size(), s.forKey('tw:a').length]; })()", expected: [2, 1] },
+  parseAmountNumber: { call: "parseAmountNumber('12.50')", expected: 12.5 },
+  splitAmountCurrency: { call: "splitAmountCurrency('CA$12.50')", expected: { prefix: 'CA$', suffix: '', num: 12.5, decimals: 2 } },
+  summarizeGold: { call: "summarizeGold([{ kind: 'cheer', amount: '500 bits' }])", expected: ['1× cheer (500 bits)'] },
+  sheetStats: { call: 'sheetStats([{ ts: 5 }, { ts: 3 }])', expected: { count: 2, firstTs: 3, gold: [] } },
+  copyHandle: { call: "copyHandle('tw', '@Alice', 'x')", expected: 'alice' },
+  writeClipboard: { call: "writeClipboard('x', { clipboard: { writeText: () => Promise.resolve() } }, null)", expected: true },
+  stripEmoteRanges: { call: "stripEmoteRanges('Kappa hi', [{ start: 0, end: 4 }], [])", expected: 'hi' },
+  stripControlChars: { call: "stripControlChars('a\\u0001b')", expected: 'ab' },
+  stripUrls: { call: "stripUrls('see https://example.com now')", expected: 'see now' },
+  isTtsBotName: { call: "isTtsBotName('Nightbot')", expected: true },
+  translateRetryable: { call: "translateRetryable({ state: 'label', reason: 'failed' })", expected: true },
+  readFeedCursor: { call: "readFeedCursor('{\"hi\":5,\"ts\":1000}', 1000, 60000)", expected: 5 },
+  createFeedCursor: { call: "createFeedCursor(5000).note(5, 1000)", expected: '{"hi":5,"ts":1000}' },
+  reactionSpawnUnits: { call: "reactionSpawnUnits({ emoji: { x: 3 } })", expected: [{ glyph: 'x', n: 3 }] },
+  spawnReactionParticle: { call: "spawnReactionParticle(document.createElement('div'), 'x', 0.5, document).className", expected: 'reaction-particle' },
+  collapseRepeatedChars: { call: "collapseRepeatedChars('soooooo')", expected: 'sooo' },
+  sanitizeSpokenBody: { call: "sanitizeSpokenBody('hi https://example.com', 120, [], {}, null)", expected: 'hi' },
+  formatOverlayUtterance: { call: "formatOverlayUtterance({ kind: 'cheer', user: 'Alice', amount: '5 bits', text: 'thanks' }, { speakBody: true, extra: [], sayAs: {} })", expected: 'Alice, cheer, 5 bits, thanks' },
+  formatOverlayChatUtterance: { call: "formatOverlayChatUtterance({ user: 'Alice', text: 'hi' }, [], {})", expected: 'Alice says hi' },
+  enqueueCapped: { call: 'enqueueCapped([1, 2], 3, 2)', expected: [2, 3] },
+  isListedBotName: { call: "isListedBotName('@Nightbot')", expected: true },
+  botFoldReason: { call: "botFoldReason({ user: 'Alice', login: 'alice' }, [])", expected: null },
+  parseBotFoldUsers: { call: "parseBotFoldUsers('[\"tw:abc\",\"bad\"]')", expected: ['tw:abc'] },
+  toggleBotFoldUser: { call: "toggleBotFoldUser(['tw:a'], 'tw:b')", expected: ['tw:b', 'tw:a'] },
+  botFoldLabel: { call: "botFoldLabel(['A', 'B', 'C'], 4)", expected: '🤖 A, B +1 · 4' },
+  feedAlarmText: { call: "feedAlarmText({ tw: 120000, yt: null }, 90000)", expected: '⚠ Twitch chat feed down · 2m' },
+  nickPrefill: { call: "nickPrefill('@Alice')", expected: 'Alice' },
+  overlayReloadDue: { call: "overlayReloadDue({ clientVersion: 'a', serverVersion: 'b', lastReloadAt: 0, now: 100000, minGapMs: 60000, busy: false })", expected: true },
+};
+
+// Helpers deliberately not in INVOCATIONS. Every PAGE_HELPERS name must be in
+// exactly one of the two, so a new helper without an entry fails the guard.
+const INVOCATION_SKIP = {
+  roleClass: 'already executed by every row the PWA/overlay render tests above build',
+  isAllowedEmojiUrl: 'already executed through renderText in the PWA/overlay render tests above',
+  isAllowedGifUrl: 'already executed through renderGifToken in the GIF render tests above',
+  renderGifToken: 'already executed by the GIF render tests at the top of this file',
+  mergeAnnotations: 'already executed through renderText in the GIF render tests above',
+  appendWithMention: 'already executed through renderText in the render tests above',
+  renderText: 'already executed through buildRow in the render tests above',
+  buildRow: 'already executed by every onmessage render test in this file',
+};
+// The overlay-config page has no EventSource, and driveClientScriptSession
+// throws when none is constructed; its 8 helpers are the same functions
+// (all in INVOCATION_SKIP above) and run on the PWA and overlay pages.
+const INVOCATION_SKIP_URLS = ['https://x/overlay/config?t=y'];
+
+describe('every interpolated helper is invoked in the vm sandbox without throwing', () => {
+  it('guard: each PAGE_HELPERS name has an invocation entry or a reasoned skip, and neither list holds a stale name', () => {
+    const all = new Set(Object.values(PAGE_HELPERS).flat());
+    for (const name of all) {
+      expect(name in INVOCATIONS || name in INVOCATION_SKIP, `${name} has no INVOCATIONS entry and is not in INVOCATION_SKIP`).toBe(true);
+      expect(name in INVOCATIONS && name in INVOCATION_SKIP, `${name} is in both INVOCATIONS and INVOCATION_SKIP`).toBe(false);
+    }
+    for (const name of [...Object.keys(INVOCATIONS), ...Object.keys(INVOCATION_SKIP)]) {
+      expect(all.has(name), `${name} is listed here but not in PAGE_HELPERS`).toBe(true);
+    }
+    for (const [name, reason] of Object.entries(INVOCATION_SKIP)) expect(reason, `${name} needs a reason`).toBeTruthy();
+    // The skipped-url exemption only holds while every helper on those pages is itself skipped or run elsewhere.
+    for (const url of INVOCATION_SKIP_URLS) {
+      for (const name of PAGE_HELPERS[url]) {
+        expect(name in INVOCATION_SKIP, `${url} :: ${name} would be unexecuted on every page`).toBe(true);
+      }
+    }
+  });
+
+  it.each(
+    Object.entries(PAGE_HELPERS)
+      .filter(([url]) => !INVOCATION_SKIP_URLS.includes(url))
+      .flatMap(([url, helpers]) => helpers.filter((name) => name in INVOCATIONS).map((name) => [url, name])),
+  )('%s :: %s', async (url, name) => {
+    const mod = await import(bundlePath);
+    const script = await extractScript(mod.default, url);
+    // The page is one IIFE, so its helpers are private. Hoisted function
+    // declarations are visible at the top of that IIFE: publish the one under
+    // test as a sandbox global there (text edit of the test copy only).
+    const iife = /\(function\s*\(\)\s*\{/.exec(script);
+    expect(iife, `${url}: page IIFE opener not found`).not.toBeNull();
+    const at = iife.index + iife[0].length;
+    const exposed = `${script.slice(0, at)}\nglobalThis.${name} = ${name};${script.slice(at)}`;
+    const { run } = driveClientScriptSession(exposed);
+    const { call, expected } = INVOCATIONS[name];
+    const out = await run(`(async () => JSON.stringify(await (${call})))()`);
+    expect(out === undefined ? undefined : JSON.parse(out)).toEqual(expected);
+  });
+});
+
 // Spoken @mentions + word map (MULTICHAT_TTS_SAY_AS) through the REAL
 // minified bundle: overlay and PWA both speak the mapped/cleaned text. The
 // overlay now references cleanSpokenName/the curse-name check/the word map
@@ -328,7 +464,8 @@ describe('transitive check: an interpolated helper must not reference a lib.js/w
 // swallowed by onmessage, i.e. silent speech, so prove they are present and
 // that the page actually speaks.
 const SAY_AS_ENV = { MULTICHAT_TTS_SAY_AS: JSON.stringify({ Word: 'wurd' }) };
-const SAY_AS_SPEECH_HELPERS = ['cleanSpokenName', 'spokenCurseKey', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'formatOverlayChatUtterance'];
+const SAY_AS_SPEECH_HELPERS = ['cleanSpokenName', 'spokenCurseKey', 'isCurseName', 'spokenNameFor', 'applySpokenWordMap', 'spokenSenderName', 'cleanSpokenMentions', 'cleanSpokenNumbers', 'formatOverlayChatUtterance'];
+const PWA_ONLY_SPEECH_HELPERS = ['collapseRepeatedChars'];
 
 describe('spoken-name helpers are interpolated on the pages that speak (minified bundle)', () => {
   it.each(['https://x/#t=x', 'https://x/overlay?t=y'])('%s carries every speech helper as a function declaration', async (url) => {
@@ -337,6 +474,9 @@ describe('spoken-name helpers are interpolated on the pages that speak (minified
     const names = url.includes('overlay') ? SAY_AS_SPEECH_HELPERS : SAY_AS_SPEECH_HELPERS.filter((n) => n !== 'formatOverlayChatUtterance');
     for (const name of names) {
       expect(script, `${url} :: ${name}`).toMatch(new RegExp('function\\s+' + name + '\\s*\\('));
+    }
+    if (!url.includes('overlay')) {
+      for (const name of PWA_ONLY_SPEECH_HELPERS) expect(script, `${url} :: ${name}`).toMatch(new RegExp('function\\s+' + name + '\\s*\\('));
     }
     expect(script).toContain('const TTS_SAY_AS = {"Word":"wurd"}');
   });
@@ -378,6 +518,15 @@ describe('real wrangler-bundle spoken text (production-parity)', () => {
       expect(spoken[i * 2 + 1]).toBe(n + ' says hi');
     });
     expect(spoken[rows.length - 1]).toBe('wurd says love wurd! and wurd');
+  });
+
+  it('overlay speaks an IV as three numbers and drops a friend code through the executed script', async () => {
+    const spoken = await overlaySpeech([
+      { id: 300, user: 'Viewer', login: 'viewer', text: 'got 15/15/15 today' },
+      { id: 301, user: 'Viewer', login: 'viewer', text: 'add me 1234 5678 9012 ok' },
+    ]);
+    expect(spoken[0]).toBe('Viewer says got 15 15 15 today');
+    expect(spoken[1]).toBe('Viewer says add me ok');
   });
 
   it('overlay financial body gets the same mention + word-map treatment (ttsBody=on)', async () => {

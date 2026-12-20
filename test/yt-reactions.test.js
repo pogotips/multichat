@@ -1,5 +1,5 @@
 // Live reaction bursts (heart/like fountain) — ingest validation, DO state,
-// and the status payload's reactions field. See CLAUDE.md / tools/yt-poller
+// and the status payload's reactions field. See docs/ARCHITECTURE.md / tools/yt-poller
 // for the poller side (frameworkUpdates.entityBatchUpdate.mutations[].payload
 // .emojiFountainDataEntity, verified 2026-09-14).
 import { describe, it, expect, vi } from 'vitest';

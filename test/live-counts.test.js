@@ -1,6 +1,6 @@
 // Live viewer/like counts (top-bar chips): pure formatting/staleness helpers,
 // Twitch Helix app-token polling, YouTube counts ingest, and the combined
-// status payload. See CLAUDE.md / docs/ARCHITECTURE.md for the feature spec.
+// status payload. See docs/ARCHITECTURE.md for the feature spec.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { formatCount, countField } from '../src/worker.js';
 import { makeHub, makeStorage, req } from './helpers/makeHub.js';

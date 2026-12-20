@@ -1,6 +1,6 @@
 // Live reaction bursts (heart/like fountain) — frameworkUpdates.entityBatchUpdate
 // .mutations[].payload.emojiFountainDataEntity, verified externally 2026-09-14
-// (see multichat/CLAUDE.md's yt-poller sections). Covers: the patch hook that
+// (see docs/ARCHITECTURE.md). Covers: the patch hook that
 // surfaces the entity through parseChatData, the pure aggregation functions in
 // capture.mjs, and a static guard on the checked-in patch file itself.
 //

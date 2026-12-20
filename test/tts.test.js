@@ -239,15 +239,15 @@ describe('cleanSpokenName', () => {
 });
 
 // ── cleanSpokenName — leading-@ strip (OBS-overlay TTS "@" fix). Runs BEFORE
-// the digit strip and the <2-char guard above, so a raw "@Jon_123" ends up
-// "Jon" (not "at Jon underscore one two three"), and never returns empty.
+// the digit strip and the <2-char guard above, so a raw "@Sam_123" ends up
+// "Sam" (not "at Sam underscore one two three"), and never returns empty.
 describe('cleanSpokenName: leading-@ strip', () => {
   it('strips a bare leading @ with no other cleanup needed', () => {
-    expect(cleanSpokenName('@Jon')).toBe('Jon');
+    expect(cleanSpokenName('@Sam')).toBe('Sam');
   });
 
   it('strips leading @ AND trailing digits together', () => {
-    expect(cleanSpokenName('@Jon_123')).toBe('Jon');
+    expect(cleanSpokenName('@Sam_123')).toBe('Sam');
   });
 
   it('a digit-free de-@ remainder is kept, even 1 char', () => {
@@ -278,7 +278,7 @@ describe('cleanSpokenName (2026-10-12 rule)', () => {
     ['x9z8', 'someone'],
     ['@RRR0O08B8', 'RRR'],
     ['12345', 'someone'],
-    ['Jon_123', 'Jon'],
+    ['Sam_123', 'Sam'],
     ['Ed', 'Ed'],
     ['Al', 'Al'],
     ['田中', '田中'],

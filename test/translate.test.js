@@ -56,8 +56,6 @@ describe('extractModelText', () => {
 
 describe('translateLabel', () => {
   it.each([
-    ['translating', 'translating…'],
-    ['same', 'already English'],
     ['empty', 'nothing to translate'],
     ['minute', 'limit hit'],
     ['budget', 'limit hit'],

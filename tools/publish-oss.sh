@@ -48,6 +48,15 @@ trap 'rm -rf "$STAGE"' EXIT
 
 rsync -a --exclude-from="${SRC}.oss-exclude" "$SRC" "$STAGE/"
 
+# --- Strip step: delete the marked private regions from every text file in
+# STAGE (see tools/strip-private-regions.mjs for the marker syntax). Runs
+# before every gate so they scan what would actually ship. It exits 1 on an
+# unbalanced or nested marker, or if any marker text survives. $DST untouched.
+if ! node "${SCRIPT_DIR}/strip-private-regions.mjs" "$STAGE"; then
+  echo "abort: strip step failed — fix the markers above before publishing ($DST untouched)" >&2
+  exit 1
+fi
+
 # --- Sweep gate: scan the STAGE for private strings before touching $DST ---
 # FORBIDDEN / FORBIDDEN_WORDS come from oss-forbidden-patterns.sh (sourced
 # above) — kept out of publish-oss.sh itself because this script IS
@@ -97,7 +106,7 @@ if [ -n "$forbidden_word_hits" ]; then
 fi
 
 # The two brand strings (built below so this published script carries neither
-# literal) are allowed only at LICENSE:3 and README.md:66
+# literal) are allowed only at LICENSE:3 and on the README.md license line (matched by shape, any line number)
 BRAND_A="pogo""tips"
 BRAND_B="pogo"".tips"
 brand_hits="$(grep -rIn --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.wrangler --exclude=publish-oss.sh -i -F -e "$BRAND_A" -e "$BRAND_B" "$STAGE" || true)"
@@ -112,7 +121,10 @@ if [ -n "$brand_hits" ]; then
     if [ "$hit_base" = "LICENSE" ] && [ "$hit_line" = "3" ]; then
       continue
     fi
-    if [ "$hit_base" = "README.md" ] && [ "$hit_line" = "66" ]; then
+    # README license line: top-level README.md only, whole line is exactly
+    # "[MIT](LICENSE) © <year> <one word> contributors." (brand-free anchor)
+    hit_content="${hit_rest#*:}"
+    if [ "$hit_file" = "${STAGE}/README.md" ] && [[ "$hit_content" == "[MIT](LICENSE) © "[0-9][0-9][0-9][0-9]\ [!\ ]*\ contributors. ]] && [[ "$hit_content" != *" "*" "*" "*" "*" "* ]]; then
       continue
     fi
     brand_violations+="$hit"$'\n'
@@ -120,7 +132,7 @@ if [ -n "$brand_hits" ]; then
 fi
 
 if [ -n "$brand_violations" ]; then
-  echo "abort: brand strings found outside the allowed LICENSE:3 / README.md:66 lines ($DST untouched):" >&2
+  echo "abort: brand strings found outside the allowed LICENSE:3 / README license lines ($DST untouched):" >&2
   printf '%s' "$brand_violations" >&2
   exit 1
 fi

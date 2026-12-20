@@ -10,6 +10,8 @@ A live chat aggregator that merges **Twitch** and **YouTube** live chat into a s
 - **Native emotes, both platforms** — Twitch emotes and YouTube custom channel emojis render inline (with text fallback).
 - **Mod actions** — Twitch `CLEARMSG`/`CLEARCHAT` and YouTube deletions mark affected rows in place (strikethrough) live and on replay.
 - **Gap recovery** — reconnect replays missed messages from the Durable Object's ring buffer via `Last-Event-ID`, so a blip doesn't lose rows.
+- **Bot-row fold** — optional phone switch that collapses runs of bot rows into one tappable line.
+- **Feed-down banner** — silent phone banner when the hub has heard nothing from Twitch or the YouTube poller for 90 s or more.
 - **Pull-to-refresh** — installed-PWA pull gesture reconnects the feed.
 - **PWA** — installable to a phone home screen; serves its own manifest and icons.
 - **Optional live counts** — Twitch viewer & follower counts, YouTube concurrent viewers.

@@ -1,8 +1,18 @@
 diff --git a/node_modules/youtube-chat/dist/parser.js b/node_modules/youtube-chat/dist/parser.js
-index 2245f50..96131ee 100644
+index 2245f50..fb1fbc4 100644
 --- a/node_modules/youtube-chat/dist/parser.js
 +++ b/node_modules/youtube-chat/dist/parser.js
-@@ -54,6 +54,16 @@ function parseChatData(data) {
+@@ -49,11 +49,26 @@ exports.getOptionsFromLivePage = getOptionsFromLivePage;
+ /** get_live_chat レスポンスを変換 */
+ function parseChatData(data) {
+     let chatItems = [];
++    // YouTube answers 200 with no continuationContents once a broadcast's chat
++    // has closed. Name it, instead of a TypeError that reads like a parser bug.
++    if (!data || !data.continuationContents || !data.continuationContents.liveChatContinuation) {
++        throw new Error("Live chat ended (no liveChatContinuation in response)");
++    }
+     if (data.continuationContents.liveChatContinuation.actions) {
+         chatItems = data.continuationContents.liveChatContinuation.actions
              .map((v) => parseActionToChatItem(v))
              .filter((v) => v !== null);
      }
@@ -19,7 +29,28 @@ index 2245f50..96131ee 100644
      const continuationData = data.continuationContents.liveChatContinuation.continuations[0];
      let continuation = "";
      if (continuationData.invalidationContinuationData) {
-@@ -92,7 +102,13 @@ function parseMessages(runs) {
+@@ -62,6 +77,20 @@ function parseChatData(data) {
+     else if (continuationData.timedContinuationData) {
+         continuation = continuationData.timedContinuationData.continuation;
+     }
++    // The /live page's first token is YouTube's default "Top chat" view, which
++    // hides messages it scores as low-quality. The first response carries a
++    // viewSelector with both views; hop to the unselected second one ("Live
++    // chat" = all messages). Picked by position + selected flag, not title
++    // (titles are localized). Later responses have no header, and once Live
++    // chat is selected this is a no-op, so it fires once per (re)connect. The
++    // Live view replays its own backlog; the poller's id dedupe absorbs it.
++    const header = data.continuationContents.liveChatContinuation.header;
++    const views = (((header || {}).liveChatHeaderRenderer || {}).viewSelector || {}).sortFilterSubMenuRenderer;
++    const allView = views && Array.isArray(views.subMenuItems) && views.subMenuItems.length === 2 ? views.subMenuItems[1] : null;
++    const allToken = allView && allView.selected === false && ((allView.continuation || {}).reloadContinuationData || {}).continuation;
++    if (typeof allToken === "string" && allToken) {
++        continuation = allToken;
++    }
+     return [chatItems, continuation];
+ }
+ exports.parseChatData = parseChatData;
+@@ -92,7 +121,13 @@ function parseMessages(runs) {
          }
          else {
              // Emoji
@@ -34,7 +65,7 @@ index 2245f50..96131ee 100644
              const isCustomEmoji = Boolean(run.emoji.isCustomEmoji);
              const shortcut = run.emoji.shortcuts ? run.emoji.shortcuts[0] : "";
              return {
-@@ -104,6 +120,23 @@ function parseMessages(runs) {
+@@ -104,6 +139,23 @@ function parseMessages(runs) {
          }
      });
  }
@@ -58,7 +89,7 @@ index 2245f50..96131ee 100644
  /** actionの種類を判別してRendererを返す */
  function rendererFromAction(action) {
      if (!action.addChatItemAction) {
-@@ -120,14 +153,162 @@ function rendererFromAction(action) {
+@@ -120,14 +172,162 @@ function rendererFromAction(action) {
          return item.liveChatPaidStickerRenderer;
      }
      else if (item.liveChatMembershipItemRenderer) {
@@ -222,7 +253,7 @@ index 2245f50..96131ee 100644
      if (messageRenderer === null) {
          return null;
      }
-@@ -136,7 +317,8 @@ function parseActionToChatItem(data) {
+@@ -136,7 +336,8 @@ function parseActionToChatItem(data) {
          message = messageRenderer.message.runs;
      }
      else if ("headerSubtext" in messageRenderer) {
@@ -232,7 +263,7 @@ index 2245f50..96131ee 100644
      }
      const authorNameText = (_b = (_a = messageRenderer.authorName) === null || _a === void 0 ? void 0 : _a.simpleText) !== null && _b !== void 0 ? _b : "";
      const ret = {
-@@ -191,6 +373,31 @@ function parseActionToChatItem(data) {
+@@ -191,6 +392,31 @@ function parseActionToChatItem(data) {
              color: convertColorToHex6(messageRenderer.bodyBackgroundColor),
          };
      }

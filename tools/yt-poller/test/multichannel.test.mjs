@@ -156,6 +156,31 @@ describe('walkChannels (error isolation, always the full list)', () => {
     expect(out[0].probe).toBe('threw');
     expect(out[0].detail).toHaveLength(160);
   });
+  it('a reason-less miss is probe "unknown" and reports probe_failed, not none_live', async () => {
+    const out = await walkChannels([A], { probe: async () => ({ videoId: null }), fetchState: vi.fn(), apiKey: 'k' });
+    expect(out[0].probe).toBe('unknown');
+    expect(chooseAttach(out)).toEqual({ chosen: null, reason: 'probe_failed' });
+    expect(decideChannelSwitch({ current: out[0], candidates: out }))
+      .toEqual({ action: 'stay', reason: 'probe_failed', chosen: null });
+  });
+  it('a returned (non-throw) probe detail is capped at 160 chars', async () => {
+    const out = await walkChannels([A], {
+      probe: async () => ({ videoId: null, reason: 'error_event', detail: 'x'.repeat(400) }),
+      fetchState: vi.fn(), apiKey: 'k',
+    });
+    expect(out[0].probe).toBe('error_event');
+    expect(out[0].detail).toHaveLength(160);
+  });
+  it('a non-string truthy detail does not throw and becomes a string of at most 160 chars', async () => {
+    for (const detail of [12345, { message: 'y'.repeat(400), toString() { return this.message; } }]) {
+      const out = await walkChannels([A], {
+        probe: async () => ({ videoId: null, reason: 'error_event', detail }),
+        fetchState: vi.fn(), apiKey: 'k',
+      });
+      expect(typeof out[0].detail).toBe('string');
+      expect(out[0].detail.length).toBeLessThanOrEqual(160);
+    }
+  });
 });
 
 describe('classifyProbeMiss', () => {

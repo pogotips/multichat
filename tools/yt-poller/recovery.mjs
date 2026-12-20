@@ -43,7 +43,9 @@ export function classifyYtItem(item, ephemeral, seenIds) {
     return { send: true, recovered: false, ephemeral: { ...ephemeral, armed: false } };
   }
 
-  const tooOld = ephemeral.armedAt - tsMs > RECOVERY_AGE_CAP_MS;
+  // ageCapMs: set by the poller for a zombie-watchdog reconnect, so the whole
+  // silent window that tripped the watchdog is replayed, not just 10 minutes.
+  const tooOld = ephemeral.armedAt - tsMs > (ephemeral.ageCapMs || RECOVERY_AGE_CAP_MS);
   const overCap = ephemeral.recoveredCount >= RECOVERY_COUNT_CAP;
   if (tooOld || overCap) {
     return { send: false, recovered: false, ephemeral };

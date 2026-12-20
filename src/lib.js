@@ -76,8 +76,8 @@ export const EMIT_TTL_MS = 30 * 60_000;
 // Spoken-name cleanup for TTS only (rule of 2026-10-12; supersedes the
 // 2026-08-05 trailing-digit-only Step1, the deferred Step2 separator-segment
 // strip e.g. darc-ttv -> darc is still NOT implemented). Rules, in order:
-//  1. Leading @s are stripped (a raw "@Jon_123" in msg.user must not be read
-//     as "at Jon underscore..."); a bare "@" falls back to the raw name.
+//  1. Leading @s are stripped (a raw "@Sam_123" in msg.user must not be read
+//     as "at Sam underscore..."); a bare "@" falls back to the raw name.
 //  2. If the name has at least 3 letters BEFORE its first digit, cut at that
 //     first digit and drop a dangling _ - . or whitespace run:
 //     RRR0O08B8 -> RRR, wiccedrasta9981 -> wiccedrasta, cool_guy_99 -> cool_guy.
@@ -296,8 +296,33 @@ export function stripEmoteRanges(text, emotes, gifs) {
 // "soooooo good" -> "sooo good". Caps a repeated-character run at 3 so a
 // message engineered to make the TTS engine drone on one sound can't, without
 // altering ordinary short repeats ("cool", "yesss").
+// Digits are exempt ("10000" stays), since chat and donation text carry numbers.
 export function collapseRepeatedChars(text) {
-  return text.replace(/(.)\1{3,}/g, '$1$1$1');
+  return text.replace(/([^\d\n\r])\1{3,}/g, '$1$1$1');
+}
+
+// Numbers the speech engine would mangle. (a) A Pokemon GO friend code (12
+// digits, contiguous or 4-4-4 split by one space/hyphen, not part of a longer
+// digit run or a 4-4-4-4 group) is dropped. (b) An IV triple (three 1-2 digit
+// ints, same "/" or "-" separator, each <= 15, none zero-padded like "01") is
+// respaced "15/14/13" -> "15 14 13" so it is read as three numbers, not a date.
+// Everything else is left as typed. No lookbehind (old iOS Safari fails to
+// parse the whole script): a captured prefix group stands in. Flat: interpolated
+// into the PWA and the overlay.
+export function cleanSpokenNumbers(text) {
+  if (!text) return '';
+  return text
+    // A leading group (g) means this is the tail of a 16-digit grouped number: keep it.
+    .replace(/(^|\D)(\d{4}[ -])?(?:\d{12}|\d{4}[ -]\d{4}[ -]\d{4})(?!\d)(?![ -]\d{4}(?!\d))/g, (m, pre, g) => (g ? m : pre))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/(^|[^\d\/.-])(\d{1,2})\s*([\/-])\s*(\d{1,2})\s*\3\s*(\d{1,2})(?!\d|\.\d|\s*[\/-]\s*\d)/g, (m, pre, a, sep, b, c) => {
+      const parts = [a, b, c];
+      for (let i = 0; i < 3; i++) {
+        if (Number(parts[i]) > 15 || (parts[i].length === 2 && parts[i][0] === '0')) return m;
+      }
+      return pre + a + ' ' + b + ' ' + c;
+    });
 }
 
 // Full pipeline, in this order: control chars -> URLs -> repeat-collapse ->
@@ -315,6 +340,7 @@ export function sanitizeSpokenBody(text, maxLen = 120, extra, sayAs, ats) {
   let out = stripControlChars(text);
   out = stripUrls(out);
   out = collapseRepeatedChars(out);
+  out = cleanSpokenNumbers(out);
   out = cleanSpokenMentions(out, extra, ats);
   out = applySpokenWordMap(out, sayAs);
   out = out.trim();
@@ -719,25 +745,135 @@ export function chatSpeakSkipReason(msg, opts) {
   return null;
 }
 
+// ── Bot-row fold (PWA only) ─────────────────────────────────────────────────
+// A run of adjacent bot rows collapses into one thin tappable row in the phone
+// feed. Display only: the rows still arrive, are stored and open on tap.
+// Pure helpers interpolated into the PWA; keep flat (no nested named closures).
+export const BOT_FOLD_KEY = 'multichat-bot-fold';             // 'on' | 'off'; absence = off
+export const BOT_FOLD_USERS_KEY = 'multichat-bot-fold-users'; // JSON array of userKeyOf keys
+export const BOT_FOLD_USERS_MAX = 100;
+export const BOT_FOLD_BODY_MAX = 20; // rows kept inside one fold; older ones drop, the count keeps counting
+export const BOT_FOLD_LABEL_NAMES = 2;
+
+// A listed bot account, exact match only. Deliberately narrower than
+// isTtsBotName: its "ends in bot" rule would fold real chatters ("Abbot",
+// "Talbot") out of sight, which costs more than skipping their speech.
+export function isListedBotName(name) {
+  const n = String(name || '').trim().replace(/^@+/, '').replace(/[✓✔✅]/g, '').trim().toLowerCase();
+  return n !== '' && TTS_BOT_NAMES.includes(n);
+}
+
+// Why a row may fold; null = never. 'listed' = a TTS_BOT_NAMES account,
+// 'user' = a chatter the streamer marked as a bot in the name sheet. Gold
+// (kind), sys rows and Read-Out-Loud redeems never fold, whoever sent them.
+export function botFoldReason(msg, foldedKeys) {
+  if (!msg || msg.sys || msg.kind || msg.readAloud) return null;
+  if (isListedBotName(msg.login) || isListedBotName(msg.user)) return 'listed';
+  const key = userKeyOf(msg);
+  if (key && Array.isArray(foldedKeys) && foldedKeys.includes(key)) return 'user';
+  return null;
+}
+
+// localStorage value -> clean key list. Malformed input gives [], never a throw.
+export function parseBotFoldUsers(raw) {
+  let list = null;
+  try { list = JSON.parse(raw); } catch (e) { return []; }
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const k of list) {
+    if (out.length >= BOT_FOLD_USERS_MAX) break;
+    if (typeof k === 'string' && /^(?:tw|yt):[A-Za-z0-9_-]{1,64}$/.test(k) && !out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+// Adds the key (newest first) or removes it if present. Capped: the oldest falls off.
+export function toggleBotFoldUser(list, key) {
+  const out = [];
+  let had = false;
+  for (const k of list) {
+    if (k === key) had = true;
+    else out.push(k);
+  }
+  if (!had) out.unshift(key);
+  return out.slice(0, BOT_FOLD_USERS_MAX);
+}
+
+// Head text of one fold: up to BOT_FOLD_LABEL_NAMES names (newest first), then the row count.
+export function botFoldLabel(names, count) {
+  const shown = names.slice(0, BOT_FOLD_LABEL_NAMES).join(', ');
+  const more = names.length > BOT_FOLD_LABEL_NAMES ? ' +' + (names.length - BOT_FOLD_LABEL_NAMES) : '';
+  return '🤖 ' + shown + more + ' · ' + count;
+}
+
+// ── Feed-down banner (PWA only) ─────────────────────────────────────────────
+// Text of the silent banner shown while a platform chip is red: the hub has
+// heard nothing from that platform (a Twitch IRC line, a YouTube poller
+// heartbeat) for staleMs or longer. '' = no banner. A null age means never
+// seen (gray chip) and is not an alarm. Interpolated into the PWA (keep flat).
+export function feedAlarmText(status, staleMs) {
+  const s = status || {};
+  const twDown = Number.isFinite(s.tw) && s.tw >= staleMs;
+  const ytDown = Number.isFinite(s.yt) && s.yt >= staleMs;
+  if (!twDown && !ytDown) return '';
+  const age = Math.max(twDown ? s.tw : 0, ytDown ? s.yt : 0);
+  const mins = Math.floor(age / 60000);
+  const dur = mins >= 1 ? mins + 'm' : Math.floor(age / 1000) + 's';
+  const who = twDown && ytDown ? 'Twitch + YouTube chat feeds' : (twDown ? 'Twitch chat feed' : 'YouTube chat feed');
+  return '⚠ ' + who + ' down · ' + dur;
+}
+
+// Name-sheet nickname field when the chatter has no nickname: their platform
+// name without a leading @, cut to NICK_MAX_LEN code points. Interpolated
+// into the PWA (keep flat).
+export function nickPrefill(user) {
+  const s = String(user || '').trim().replace(/^@+/, '').trim();
+  return Array.from(s).slice(0, NICK_MAX_LEN).join('').trim();
+}
+
+
 export function formatChatUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
+  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(cleanSpokenNumbers(collapseRepeatedChars(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
   return spokenSenderName(msg.nick || msg.user || msg.login || '', extra, sayAs) + ', ' + body;
 }
 
 // Read-Out-Loud redeem line: same body as formatChatUtterance, but an empty
 // body (emote-only, URL-only) yields '' so nothing is spoken. Flat: PWA.
 export function readoutUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
+  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenMentions(cleanSpokenNumbers(collapseRepeatedChars(stripUrls(stripControlChars(stripEmoteRanges(msg.text, msg.emotes, msg.gifs))))), extra, msg.ats), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
   return body ? spokenSenderName(msg.nick || msg.user || msg.login || '', extra, sayAs) + ', ' + body : '';
 }
 
 // Overlay plain-chat line (tts=all): "<name> says <body>". Same name path and
 // same @mention/word-map treatment as the PWA lines above, so overlay speech
-// matches PWA speech; no bleep here (the overlay never had one). '' when
+// matches PWA speech; strips control chars and URLs, fixes IVs / drops friend
+// codes (cleanSpokenNumbers); no bleep here (the overlay never had one). '' when
 // there is no body. Flat: interpolated into the overlay.
 export function formatOverlayChatUtterance(msg, extra, sayAs) {
-  const body = applySpokenWordMap(cleanSpokenMentions(msg.text || '', extra, msg.ats), sayAs);
+  const body = applySpokenWordMap(cleanSpokenMentions(cleanSpokenNumbers(stripUrls(stripControlChars(msg.text || ''))), extra, msg.ats), sayAs).trim();
   return body ? spokenSenderName(msg.nick || msg.user, extra, sayAs) + ' says ' + body : '';
+}
+
+// Tap on a shown translation reads it: "<name>, <translated body>". The body
+// is model output, so it gets the same control-char/URL strip, bleep, word map
+// and length cap as a chat line (no emote ranges or @mention offsets apply).
+// '' when there is no body. Flat: PWA.
+export function translationUtterance(msg, translated, extra, sayAs) {
+  const body = applySpokenWordMap(bleepSpokenText(cleanSpokenNumbers(collapseRepeatedChars(stripUrls(stripControlChars(String(translated || ''))))), extra), sayAs).slice(0, TTS_CHAT_TEXT_MAX).trim();
+  return body ? spokenSenderName(msg.nick || msg.user || msg.login || '', extra, sayAs) + ', ' + body : '';
+}
+
+// A tapped re-read is dropped when the same line is already being spoken or is
+// queued (fast taps never stack), or when the queue already holds `cap` gold
+// items (enqueueSpeechItem would then drop a real alert). Flat: PWA.
+export function tapSpeechBlocked(queue, current, key, cap) {
+  if (current && current.tapKey === key) return true;
+  let gold = 0;
+  for (let i = 0; i < queue.length; i++) {
+    if (queue[i].tapKey === key) return true;
+    if (queue[i].gold) gold++;
+  }
+  return gold >= cap;
 }
 
 // Longest a spoken line may go without an end event before the PWA skips it.
@@ -830,8 +966,6 @@ export function extractModelText(out) {
 }
 
 export function translateLabel(reason) {
-  if (reason === 'translating') return 'translating…';
-  if (reason === 'same') return 'already English';
   if (reason === 'empty') return 'nothing to translate';
   if (reason === 'minute' || reason === 'budget') return 'limit hit';
   return 'failed';
@@ -1004,12 +1138,19 @@ export const EMOTE_ID_RE = /^[A-Za-z0-9_]+$/;
 // The single implementation of the YouTube emoji-host allowlist: the worker
 // runs it at ingest (sanitizeYtEmotes blanks disallowed urls) and the client
 // pages re-run it as defense in depth (this function is stringified into them).
+// gstatic.com is a shared Google CDN, so isAllowedEmojiUrl also requires the
+// /youtube/img/emojis/ path there; a rejected url degrades to alt/shortcode text.
 export const ALLOWED_EMOJI_HOST_RE = /(^|\.)(ggpht\.com|googleusercontent\.com|gstatic\.com)$/;
 
 export function isAllowedEmojiUrl(url) {
   try {
     const u = new URL(url);
-    return u.protocol === 'https:' && ALLOWED_EMOJI_HOST_RE.test(u.hostname);
+    if (u.protocol !== 'https:' || !ALLOWED_EMOJI_HOST_RE.test(u.hostname)) return false;
+    // gstatic.com is a shared Google CDN: only the YouTube emoji path is trusted.
+    if (u.hostname === 'gstatic.com' || u.hostname.endsWith('.gstatic.com')) {
+      return u.pathname.startsWith('/youtube/img/emojis/');
+    }
+    return true;
   } catch {
     return false;
   }

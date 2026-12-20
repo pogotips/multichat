@@ -42,8 +42,8 @@ describe('collapseRepeatedChars', () => {
 
 describe('sanitizeSpokenBody', () => {
   it('runs the full pipeline: control chars -> URLs -> collapse -> mentions -> cap', () => {
-    const out = sanitizeSpokenBody('hey @Jon\x00 soooo hyped https://example.com/x !!!');
-    expect(out).toBe('hey Jon sooo hyped !!!');
+    const out = sanitizeSpokenBody('hey @Sam\x00 soooo hyped https://example.com/x !!!');
+    expect(out).toBe('hey Sam sooo hyped !!!');
   });
 
   it('caps the body at 120 chars, separate from and before the whole-utterance cap', () => {
@@ -65,14 +65,14 @@ describe('sanitizeSpokenBody', () => {
 });
 
 describe('formatOverlayUtterance', () => {
-  const financialMsg = { user: 'baller', kind: 'cheer', amount: '500 bits', text: 'hey @Jon thanks!!! https://x.com' };
+  const financialMsg = { user: 'baller', kind: 'cheer', amount: '500 bits', text: 'hey @Sam thanks!!! https://x.com' };
 
   it('speakBody:false matches formatUtterance exactly (today\'s PWA behavior)', () => {
     expect(formatOverlayUtterance(financialMsg, { speakBody: false })).toBe('baller, cheer, 500 bits');
   });
 
   it('speakBody:true appends the sanitized body', () => {
-    expect(formatOverlayUtterance(financialMsg, { speakBody: true })).toBe('baller, cheer, 500 bits, hey Jon thanks!!!');
+    expect(formatOverlayUtterance(financialMsg, { speakBody: true })).toBe('baller, cheer, 500 bits, hey Sam thanks!!!');
   });
 
   it('a body that sanitizes to empty degrades to the base line, not a broken utterance', () => {

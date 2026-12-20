@@ -70,10 +70,40 @@ export function resolveLiveness({ gateEnabled, sampleState, sampleAt, now }) {
 // suppresses. not_live gets the cheap rediscovery cadence; live/unknown/
 // gate_off all get the patient backstop (gate_off uses the pre-audit legacy
 // constant so the kill switch is a true rollback).
-export function selectWatchdogThreshold({ gateEnabled, liveness }) {
+export function selectWatchdogThreshold({ gateEnabled, liveness, quietFires = 0 }) {
   if (!gateEnabled) return { min: LEGACY_ZOMBIE_WATCHDOG_MIN, cycles: LEGACY_ZOMBIE_WATCHDOG_CYCLES };
   if (liveness === 'not_live') return { min: REDISCOVERY_MIN, cycles: REDISCOVERY_CYCLES };
-  return { min: ZOMBIE_WATCHDOG_MIN, cycles: ZOMBIE_WATCHDOG_CYCLES };
+  const factor = zombieBackoffFactor(quietFires);
+  return { min: ZOMBIE_WATCHDOG_MIN * factor, cycles: ZOMBIE_WATCHDOG_CYCLES * factor };
+}
+
+// Quiet-chat backoff (2026-12-18): a zombie reconnect that brings back no new
+// message means the chat was just quiet, not stuck. On 2026-12-17 a live
+// stream with 4 messages in 3 hours was torn down and re-attached 11 times.
+// Each such "quiet fire" doubles the patient threshold, 15 -> 30 -> 60 min,
+// and the caller resets the count on the first new message. The caller also
+// widens the recovery age cap to the threshold that fired, so a real zombie
+// behind a backed-off threshold still gets its silent window replayed.
+export const ZOMBIE_BACKOFF_MAX_STEPS = 2;
+export function zombieBackoffFactor(quietFires) {
+  const steps = Number.isInteger(quietFires) && quietFires > 0 ? Math.min(quietFires, ZOMBIE_BACKOFF_MAX_STEPS) : 0;
+  return 2 ** steps;
+}
+
+// Quiet-chat backoff state (fires in a row + the one-shot recovery age cap),
+// kept here so it is unit-testable; poller.mjs holds one module-level instance.
+export function createQuietBackoff() {
+  let fires = 0;
+  let recoveryAgeCapMs = null;
+  return {
+    get fires() { return fires; },
+    onMessage() { fires = 0; },
+    onEnd(reason) {
+      if (!String(reason || '').startsWith('zombie watchdog')) { fires = 0; recoveryAgeCapMs = null; }
+    },
+    onZombieFire(thresholdMin) { recoveryAgeCapMs = (thresholdMin + 1) * 60_000; fires++; },
+    takeRecoveryAgeCap() { const cap = recoveryAgeCapMs; recoveryAgeCapMs = null; return cap; },
+  };
 }
 
 // Pure zeroStreak decision step for the heartbeat interval's empty-200
@@ -81,7 +111,7 @@ export function selectWatchdogThreshold({ gateEnabled, liveness }) {
 // callers own the actual side effect (runRediscoveryProbe() vs
 // currentLiveChat.stop()), this only decides WHICH cadence applies and
 // WHICH path (probe-triggering vs the zombie backstop) gets taken.
-export function watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled }) {
+export function watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, liveness, gateEnabled, quietFires = 0 }) {
   if (!liveChatSessionActive) return { zeroStreak: 0, fired: false, event: null };
   // 2026-10-31 waiting-room fix: a waiting room re-serves its stale chat on
   // every poll, so fetched stays >0 while posted stays 0 and the not_live
@@ -92,7 +122,7 @@ export function watchdogTick({ liveChatSessionActive, zeroStreak, cycleFetched, 
   const notLiveCadence = gateEnabled && liveness === 'not_live';
   if (cycleFetched !== 0 && !notLiveCadence) return { zeroStreak: 0, fired: false, event: null };
   const nextZeroStreak = zeroStreak + 1;
-  const { cycles } = selectWatchdogThreshold({ gateEnabled, liveness });
+  const { cycles } = selectWatchdogThreshold({ gateEnabled, liveness, quietFires });
   if (nextZeroStreak >= cycles) {
     const event = gateEnabled && liveness === 'not_live' ? 'yt_rediscovery' : 'zombie_watchdog_reconnect';
     return { zeroStreak: 0, fired: true, event };

@@ -1,5 +1,5 @@
 // YouTube Data API videos.list counts (concurrent viewers + likes) — the
-// poller-side half of the live-counts feature (see CLAUDE.md/ARCHITECTURE.md
+// poller-side half of the live-counts feature (see docs/ARCHITECTURE.md
 // in the parent multichat worker). Split out from poller.mjs, same shape as
 // normalize.mjs/recovery.mjs, so both the video-id lifecycle and the network
 // call are testable in isolation without booting the whole poller process.

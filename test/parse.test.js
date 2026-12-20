@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { logEvents } from './helpers/logEvents.js';
+import { isAllowedEmojiUrl } from '../src/lib.js';
 import {
   parseIrcTags,
   parsePrivmsg,
@@ -929,6 +930,37 @@ describe('normalizeYt', () => {
         }],
       });
       expect(result.emotes[0].url).toBe('https://www.gstatic.com/youtube/img/emojis/emoji_u1f44b_pink.png');
+    });
+
+    it.each([
+      'https://www.gstatic.com/images/x.png',
+      'https://fonts.gstatic.com/s/x',
+      'https://gstatic.com/youtube/img/other/x.png',
+      'http://www.gstatic.com/youtube/img/emojis/x.png',
+    ])('blanks the url of a gstatic emote outside the emoji path or over http (%s), keeps row and alt', (url) => {
+      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const result = normalizeYt({
+        user: 'Alice',
+        text: 'gg :_smile:',
+        emotes: [{ start: 3, end: 10, url, alt: ':_smile:' }],
+      });
+      expect(result.text).toBe('gg :_smile:');
+      expect(result.emotes).toEqual([{ start: 3, end: 10, alt: ':_smile:' }]);
+      expect(logEvents(spy, 'emoji_host_rejected').length).toBe(1);
+      spy.mockRestore();
+    });
+
+    it('isAllowedEmojiUrl: gstatic only under /youtube/img/emojis/, ggpht and googleusercontent host-only', () => {
+      expect(isAllowedEmojiUrl('https://www.gstatic.com/youtube/img/emojis/x.png')).toBe(true);
+      expect(isAllowedEmojiUrl('https://gstatic.com/youtube/img/emojis/x.png')).toBe(true);
+      expect(isAllowedEmojiUrl('https://www.gstatic.com/images/x.png')).toBe(false);
+      expect(isAllowedEmojiUrl('https://fonts.gstatic.com/s/x')).toBe(false);
+      expect(isAllowedEmojiUrl('http://www.gstatic.com/youtube/img/emojis/x.png')).toBe(false);
+      expect(isAllowedEmojiUrl('https://www.gstatic.com/youtube/img/emojis')).toBe(false);
+      expect(isAllowedEmojiUrl('https://yt3.ggpht.com/any/path.png')).toBe(true);
+      expect(isAllowedEmojiUrl('https://lh3.googleusercontent.com/any')).toBe(true);
+      expect(isAllowedEmojiUrl('https://evilgstatic.com/youtube/img/emojis/x.png')).toBe(false);
+      expect(isAllowedEmojiUrl('not a url')).toBe(false);
     });
 
     it('degrades a disallowed host: url blanked, entry+alt kept, row never dropped', () => {
